@@ -31,7 +31,7 @@ struct CellExtraStore;
 // renumbers refs globally, so every terminal contributes before it starts.
 struct VtCellExtraCollection {
     stl::Vector<TerminalCell*>& cells;
-    stl::Vector<u32*> roots;
+    stl::Vector<u32*>& roots;
 };
 
 // The slot a window's shared extras store lives in: the model reads the

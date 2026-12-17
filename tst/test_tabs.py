@@ -96,7 +96,9 @@ class TabTest(unittest.TestCase):
         # All sessions share the window's extras store. A collection driven
         # by the shown session must also relocate the background one's cells.
         with Shitty(columns=10, rows=3, save_lines=0) as terminal:
-            terminal.write("e\u0301".encode())
+            terminal.write(
+                b"\x1b]8;;https://first.test\x1b\\" + "e\u0301".encode()
+            )
             terminal.present()
             self.assertEqual(
                 terminal.model_snapshot().cell(0, 0).grapheme,
@@ -112,11 +114,40 @@ class TabTest(unittest.TestCase):
                 )
 
             terminal.chord_prev_tab()
+            terminal.write(b"X")
             terminal.present()
+            snapshot = terminal.model_snapshot()
             self.assertEqual(
-                terminal.model_snapshot().cell(0, 0).grapheme,
+                snapshot.cell(0, 0).grapheme,
                 (ord("e"), 0x0301),
             )
+            self.assertEqual(snapshot.cell(1, 0).char, "X")
+            self.assertEqual(terminal.hyperlink(0, 0), "https://first.test")
+            self.assertEqual(terminal.hyperlink(1, 0), "https://first.test")
+
+    def test_closed_session_is_not_read_during_collection(self):
+        with Shitty(columns=20, rows=4, save_lines=10) as terminal:
+            terminal.write(
+                b"\x1b]8;id=first;https://fuzz.test/first\x1b\\"
+                + "e\u0301".encode()
+            )
+            terminal.present()
+            terminal.new_session()
+            terminal.close_session(0)
+            terminal.write(b".")
+            terminal.write(b".")
+            for begin in range(0x1000, 0x1000 + 20_000, 1_000):
+                terminal.write(
+                    b"".join(
+                        b"\x1b[H" + chr(codepoint).encode() + "\u0301".encode()
+                        for codepoint in range(begin, begin + 1_000)
+                    )
+                )
+
+            terminal.write(b"OK")
+            terminal.present()
+            self.assertEqual(terminal.session_state(), (1, 0))
+            self.assertIn("OK", terminal.screen_text())
 
     def test_feeding_a_background_session_stays_off_the_shown_screen(self):
         # A background shell keeps talking while another tab is up: its

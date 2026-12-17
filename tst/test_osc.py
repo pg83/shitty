@@ -16,6 +16,27 @@ class OscProtocolTest(unittest.TestCase):
                 b"https://example/\xc2x",
             )
 
+    def test_active_hyperlink_survives_compacting_collection(self):
+        def osc8(identity):
+            return f"\x1b]8;id={identity};https://fuzz.test/{identity}\x1b\\".encode()
+
+        with Shitty(columns=20, rows=4, save_lines=10) as terminal:
+            terminal.write(osc8(2001) + "a\u0301".encode())
+            terminal.write(osc8("second") + b"X")
+            for batch in range(20):
+                begin = 0x1000 + batch * 1_000
+                terminal.write(
+                    b"".join(
+                        b"\x1b[H" + chr(codepoint).encode() + "\u0301".encode()
+                        for codepoint in range(begin, begin + 1_000)
+                    )
+                )
+
+            self.assertEqual(terminal.hyperlink_count(), 1)
+            self.assertEqual(
+                terminal.hyperlink(0, 0), "https://fuzz.test/second"
+            )
+
     def test_osc52_selectors(self):
         cases = {
             b";WA==": (True, True),

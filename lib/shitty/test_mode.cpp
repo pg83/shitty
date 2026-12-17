@@ -771,7 +771,6 @@ void DropDelivery::run() {
 }
 
 namespace {
-
     // The scheduler serving the control fiber; writeAll parks on it when
     // the nonblocking control socket fills.
     static plt::Scheduler* controlScheduler = nullptr;
@@ -1241,7 +1240,6 @@ namespace {
     static unsigned cellFlags(const TerminalCell& cell) {
         return cellFlags(cell, 0);
     }
-
 }
 
 VtermTraceImpl::~VtermTraceImpl() {
@@ -1892,7 +1890,6 @@ bool TestTerminal::advanceSelectionAutoscroll() {
 }
 
 namespace {
-
     static void drainInput(int fd, Buffer& output) {
         output.reset();
         char chunk[4096];
@@ -2197,6 +2194,7 @@ int runTestMode(Composer& composer, TestInput& input, plt::WindowEvents& events,
         }
         sessionKits.pushBack({composer.pool->make<TestTerminal>(composer, *sessions->activeTerminal(), *extraTrace->testApi, *extraPty, renderer, window), extraPty, extraTrace});
         trackedActiveTerminal = sessions->activeTerminal();
+        renderer.attach(*extraTrace->testApi);
     });
     TestSessionAction trackClosedSession([&]() {
         size_t closed = sessionKits.length();
@@ -2214,9 +2212,11 @@ int runTestMode(Composer& composer, TestInput& input, plt::WindowEvents& events,
         }
         sessionKits.popBack();
         trackedActiveTerminal = sessions->activeTerminal();
+        renderer.attach(kitFor(trackedActiveTerminal).terminal->testApi);
     });
     const auto trackSwitch = [&]() {
         trackedActiveTerminal = sessions->activeTerminal();
+        renderer.attach(kitFor(trackedActiveTerminal).terminal->testApi);
     };
     TestSessionAction trackPreviousSession(trackSwitch);
     TestSessionAction trackNextSession(trackSwitch);
@@ -3482,7 +3482,6 @@ int runTestMode(Composer& composer, TestInput& input, plt::WindowEvents& events,
                 // stream transactions wait on.
                 controlScheduler->yield();
             }
-
         } catch (Exception& error) {
             writeParts(controlFd, StringView(u8"ERR "), error.description(), StringView(u8"\n"));
         }
