@@ -92,6 +92,32 @@ class TabTest(unittest.TestCase):
             self.assertIn("AB", terminal.screen_text())
             self.assertNotIn("XY", terminal.screen_text())
 
+    def test_collection_preserves_background_session_graphemes(self):
+        # All sessions share the window's extras store. A collection driven
+        # by the shown session must also relocate the background one's cells.
+        with Shitty(columns=10, rows=3, save_lines=0) as terminal:
+            terminal.write("e\u0301".encode())
+            terminal.present()
+            self.assertEqual(
+                terminal.model_snapshot().cell(0, 0).grapheme,
+                (ord("e"), 0x0301),
+            )
+            terminal.new_session()
+            for begin in range(0x1000, 0x1000 + 50_000, 1_000):
+                terminal.write(
+                    b"".join(
+                        b"\x1b[H" + chr(codepoint).encode() + "\u0301".encode()
+                        for codepoint in range(begin, begin + 1_000)
+                    )
+                )
+
+            terminal.chord_prev_tab()
+            terminal.present()
+            self.assertEqual(
+                terminal.model_snapshot().cell(0, 0).grapheme,
+                (ord("e"), 0x0301),
+            )
+
     def test_feeding_a_background_session_stays_off_the_shown_screen(self):
         # A background shell keeps talking while another tab is up: its
         # bytes must neither show through nor get lost.

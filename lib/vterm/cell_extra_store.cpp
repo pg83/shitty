@@ -9,11 +9,11 @@
 #include <lib/vterm/fatal.h>
 #include <lib/vterm/listener.h>
 
+#include <std/alg/xchg.h>
 #include <std/lib/list.h>
 #include <std/str/hash.h>
 #include <std/str/view.h>
 #include <std/sym/i_map.h>
-#include <std/alg/xchg.h>
 #include <std/alg/minmax.h>
 #include <std/dbg/assert.h>
 #include <std/lib/buffer.h>
@@ -247,8 +247,7 @@ namespace {
 HyperlinkHandle::HyperlinkHandle(StringView identity_, StringView payload_, u32 displayId_) noexcept
     : identity(identity_)
     , payload(payload_)
-    , displayId(displayId_)
-{
+    , displayId(displayId_) {
 }
 
 BufferList::BufferList(ObjPool& pool)
@@ -921,6 +920,14 @@ void VtCellExtras::replace(CellExtraStore* next) {
     }
     store = next;
     notifyChanged();
+}
+
+void VtCellExtras::notifyCollect(VtCellExtraCollection& collection) {
+    for (IntrusiveNode* node = collectListeners.mutFront(); node != collectListeners.mutEnd();) {
+        Listener* const listener = static_cast<Listener*>(node);
+        node = node->next;
+        listener->onListen(&collection);
+    }
 }
 
 void VtCellExtras::notifyChanged() {

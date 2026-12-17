@@ -404,6 +404,14 @@ namespace {
         bool rectangularSelectionKeyConsumed = false;
     };
 
+    struct VtermExtraCollector final: public Listener {
+        explicit VtermExtraCollector(VtermImpl* terminal_);
+
+        void onListen(void*) override;
+
+        VtermImpl* terminal;
+    };
+
     // A permanent timer fiber body dispatching to one VtermImpl method.
     struct VtermTimerBody final: public Runable {
         VtermTimerBody(VtermImpl* parent, void (VtermImpl::*method)());
@@ -606,6 +614,7 @@ namespace {
         void fillScreen(u16 ch);
         void collectCellExtrasIfNeeded(bool force = false);
         void collectCellExtras();
+        void appendCellExtras(VtCellExtraCollection& collection);
 
         void normalizeCursorPos();
         bool isCursorInsideMargins() const;
@@ -969,6 +978,7 @@ namespace {
         void applyPaletteColor(u16 index, Color color);
 
         VtermInput input;
+        VtermExtraCollector extraCollector{this};
         VtermTimerBody syncBody_{this, &VtermImpl::runSyncWatchdog};
         VtermTimerBody blinkBody_{this, &VtermImpl::runBlink};
         VtermTimerBody autoscrollBody_{this, &VtermImpl::runAutoscroll};
@@ -1449,6 +1459,15 @@ void VtermImpl::spawnPtyWrite(StringView bytes) {
         const plt::LockGuard guard(*ptyMutex_);
         writePtyLocked(StringView(data, view.length()));
     });
+}
+
+VtermExtraCollector::VtermExtraCollector(VtermImpl* terminal_)
+    : terminal(terminal_)
+{
+}
+
+void VtermExtraCollector::onListen(void* argument) {
+    terminal->appendCellExtras(*static_cast<VtCellExtraCollection*>(argument));
 }
 
 VtermInput::VtermInput(VtermImpl* terminal_)
@@ -3320,17 +3339,27 @@ void VtermImpl::collectCellExtrasIfNeeded(bool force) {
 
 void VtermImpl::collectCellExtras() {
     extraCells.clear();
-    u32* roots[2];
-    size_t rootCount = 0;
+    Vector<u32*> roots;
+    VtCellExtraCollection collection{extraCells, roots};
+    // The store belongs to the window, not to this terminal. Renumbering
+    // only our own refs would leave every background session dangling.
+    extras_.notifyCollect(collection);
+
+    CellExtraStore& extras = *extras_.store;
+    extras.collect(extraCells, roots.data(), roots.length());
+    extraCells.clear();
+}
+
+void VtermImpl::appendCellExtras(VtCellExtraCollection& collection) {
     if (activeHyperlink != 0) {
-        roots[rootCount++] = &activeHyperlink;
+        collection.roots.pushBack(&activeHyperlink);
     }
     if (inputGraphemeScreen != nullptr && inputGraphemeHyperlink != 0) {
-        roots[rootCount++] = &inputGraphemeHyperlink;
+        collection.roots.pushBack(&inputGraphemeHyperlink);
     }
-    frame_pri->collectExtraCells(extraCells);
+    frame_pri->collectExtraCells(collection.cells);
     if (altScreenInitialized) {
-        frame_alt->collectExtraCells(extraCells);
+        frame_alt->collectExtraCells(collection.cells);
     }
     // The composition preview and the slice the overlay points at live
     // outside both frames, and their clusters reference the same store:
@@ -3340,16 +3369,12 @@ void VtermImpl::collectCellExtras() {
         for (size_t index = 0; index != cells.length(); ++index) {
             TerminalCell& cell = cells.mut(index);
             if (cell.hasExtra()) {
-                extraCells.pushBack(&cell);
+                collection.cells.pushBack(&cell);
             }
         }
     };
     collectPreeditCells(preeditCells);
     collectPreeditCells(preeditWindow);
-
-    CellExtraStore& extras = *extras_.store;
-    extras.collect(extraCells, roots, rootCount);
-    extraCells.clear();
 }
 
 bool VtermImpl::advanceAnimation(bool force) {
@@ -8868,19 +8893,9 @@ namespace {
         0x007e,
         0x007f,
     };
-
 }
 
-const u16* VtermImpl::charCodes[] = {
-
-    nullptr,
-    uc_DecSpec,
-    uc_DecSuppl,
-    uc_DecSuppl,
-    uc_DecTechn,
-    uc_IsoLatin1,
-    uc_IsoUK
-};
+const u16* VtermImpl::charCodes[] = {nullptr, uc_DecSpec, uc_DecSuppl, uc_DecSuppl, uc_DecTechn, uc_IsoLatin1, uc_IsoUK};
 
 u32 VtermImpl::translateCharset(Charset charset, unsigned char ch) const {
     const bool userPreference = charset == Charset::DecUserPref;
@@ -9007,6 +9022,7 @@ VtermImpl::VtermImpl(ObjPool& owner, VtGeometry& geometry_, const VtConfigSlot& 
         throw;
     }
     cf = frame_pri;
+    extras_.collectListeners.pushBack(&extraCollector);
     outputRows.grow((size_t)(geometry.rows));
     makePalette256(config(), colors.palette);
     memcpy(originalPalette256, colors.palette, sizeof(originalPalette256));

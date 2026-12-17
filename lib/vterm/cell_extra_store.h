@@ -27,15 +27,24 @@ struct CellExtraView {
 
 struct CellExtraStore;
 
+// The live objects of every terminal sharing one store. A collection
+// renumbers refs globally, so every terminal contributes before it starts.
+struct VtCellExtraCollection {
+    stl::Vector<TerminalCell*>& cells;
+    stl::Vector<u32*> roots;
+};
+
 // The slot a window's shared extras store lives in: the model reads the
 // current store through it. A collection renumbers the refs and moves
 // the content, so it walks the listeners - the caches keyed on extra
 // refs or pointers are void - even though the store object stays.
 struct VtCellExtras {
     void replace(CellExtraStore* next);
+    void notifyCollect(VtCellExtraCollection& collection);
     void notifyChanged();
 
     CellExtraStore* store = nullptr;
+    stl::IntrusiveList collectListeners;
     stl::IntrusiveList changedListeners;
 };
 
