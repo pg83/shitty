@@ -117,6 +117,10 @@ saveLines = 500
 # CLI: -showWraps / +showWraps — Show a marker at the right edge of soft-wrapped lines.
 showWraps = false
 
+# CLI: -tabPosition POSITION — Set which window edge carries the tab strip: top
+# (the native title bar), bottom, left or right. The strip appears with two or more tabs.
+# tabPosition = "top"
+
 # CLI: -title TEXT — Set the initial window title.
 title = "Shitty"
 

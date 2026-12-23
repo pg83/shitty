@@ -50,6 +50,18 @@ enum class InputActions : u8 {
     LineEnd,
     KillLine,
     EraseWord,
+    // Pane splits of the active tab, tmux-style: a vertical split puts
+    // the panes side by side, a horizontal split stacks them. Closing a
+    // pane shrinks the tab back; the focus chords walk the split tree.
+    SplitVertical,
+    SplitHorizontal,
+    ClosePane,
+    FocusPaneLeft,
+    FocusPaneRight,
+    FocusPaneUp,
+    FocusPaneDown,
+    FocusPaneNext,
+    FocusPanePrevious,
     Count,
 };
 

@@ -30,6 +30,10 @@ namespace {
     static constexpr u32 incFontText = 0;
     static constexpr u16 tabModifiers = InputSuper;
     static constexpr u16 tabSwitchModifiers = InputSuper | InputShift;
+    static constexpr u16 splitVerticalModifiers = InputSuper;
+    static constexpr u32 splitKey = 'd';
+    static constexpr u16 splitHorizontalModifiers = InputSuper | InputShift;
+    static constexpr u16 paneFocusModifiers = InputSuper | InputAlt;
 #elif defined(__linux__)
     static constexpr u16 copyModifiers = InputControl | InputShift;
     static constexpr u16 inactiveCopyModifiers = InputSuper;
@@ -37,6 +41,10 @@ namespace {
     static constexpr u32 incFontText = '+';
     static constexpr u16 tabModifiers = InputControl | InputShift;
     static constexpr u16 tabSwitchModifiers = InputControl | InputShift;
+    static constexpr u16 splitVerticalModifiers = InputControl | InputShift;
+    static constexpr u32 splitKey = 'e';
+    static constexpr u16 splitHorizontalModifiers = InputControl | InputShift | InputAlt;
+    static constexpr u16 paneFocusModifiers = InputControl | InputShift | InputAlt;
 #else
     #error Unsupported platform
 #endif
@@ -236,6 +244,27 @@ STD_TEST_SUITE(InputBindings) {
         STD_INSIST(!composer.inputBindings->key({InputKey::Printable, InputAction::Press, InputControl, 0, 'l'}));
         STD_INSIST(clear.calls == 1);
 #endif
+    }
+
+    // The pane chords must exist in both platform blocks, like the tab
+    // chords: a split bound on one platform only would silently not
+    // exist on the other.
+    STD_TEST(PaneActionsAreBoundOnThisPlatform) {
+        auto pool = ObjPool::fromMemory();
+        Composer& composer = *pool->make<Composer>(pool.mutPtr());
+        CountBinding splitVertical;
+        CountBinding splitHorizontal;
+        CountBinding focusRight;
+        composer.splitVerticalListeners.pushBack(&splitVertical);
+        composer.splitHorizontalListeners.pushBack(&splitHorizontal);
+        composer.focusPaneRightListeners.pushBack(&focusRight);
+
+        STD_INSIST(composer.inputBindings->key({InputKey::Printable, InputAction::Press, splitVerticalModifiers, 0, splitKey}));
+        STD_INSIST(splitVertical.calls == 1);
+        STD_INSIST(composer.inputBindings->key({InputKey::Printable, InputAction::Press, splitHorizontalModifiers, 0, splitKey}));
+        STD_INSIST(splitHorizontal.calls == 1);
+        STD_INSIST(composer.inputBindings->key({InputKey::Right, InputAction::Press, paneFocusModifiers, 0, 0}));
+        STD_INSIST(focusRight.calls == 1);
     }
 
     STD_TEST(ActionCanHaveMultiplePlatformBindings) {

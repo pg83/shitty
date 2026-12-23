@@ -265,9 +265,9 @@ namespace {
         }
     }
 
-    int reapChild() {
+    int reapChild(pid_t expected = -1) {
         int status = 0;
-        const pid_t child = waitpid(-1, &status, 0);
+        const pid_t child = waitpid(expected, &status, 0);
         STD_INSIST(child > 0);
         return status;
     }
@@ -735,15 +735,20 @@ STD_TEST_SUITE(Pty) {
     STD_TEST(OwnerDeathReturnsTheStreamLoan) {
         RealPtyFixture fixture;
         ObjPool* const owner = ObjPool::fromMemoryRaw();
-        char script[] = "printf payload; sleep 5";
-        PtyHandle* const handle = spawnShell(*fixture.pty, *owner, script);
+        // The helper writes only after restoring and unblocking SIGHUP.
+        char mode[] = "hangup";
+        PtyHandle* const handle = spawnHelper(*fixture.pty, *owner, mode);
 
         // The loan dies with the owner: the destructor releases the
         // chain the client never gave back.
         PtyHandle::Chunk* const chunks = handle->acquire();
         STD_INSIST(chunks != nullptr);
+        // Another test's shell can exit between its last nonblocking
+        // reap and this wait. The helper leads its own foreground group.
+        const pid_t helper = handle->foregroundProcessGroup();
+        STD_INSIST(helper > 0);
         delete owner;
-        const int status = reapChild();
+        const int status = reapChild(helper);
 
         STD_INSIST(WIFSIGNALED(status));
         STD_INSIST(WTERMSIG(status) == SIGHUP);
@@ -752,8 +757,9 @@ STD_TEST_SUITE(Pty) {
     STD_TEST(EngagedOwnerDeathReturnsTheLoan) {
         EngagedPtyFixture fixture;
         ObjPool* const owner = ObjPool::fromMemoryRaw();
-        char script[] = "printf payload; sleep 5";
-        PtyHandle* const handle = spawnShell(*fixture.pty, *owner, script);
+        // The helper writes only after restoring and unblocking SIGHUP.
+        char mode[] = "hangup";
+        PtyHandle* const handle = spawnHelper(*fixture.pty, *owner, mode);
         handle->engage();
 
         // The feed keeps its acquired ring span and parks; teardown
@@ -771,8 +777,12 @@ STD_TEST_SUITE(Pty) {
             return holding;
         });
 
+        // Another test's shell can exit between its last nonblocking
+        // reap and this wait. The helper leads its own foreground group.
+        const pid_t helper = handle->foregroundProcessGroup();
+        STD_INSIST(helper > 0);
         delete owner;
-        const int status = reapChild();
+        const int status = reapChild(helper);
         STD_INSIST(WIFSIGNALED(status));
         STD_INSIST(WTERMSIG(status) == SIGHUP);
     }

@@ -6,9 +6,11 @@
 
 #include "input_bindings.h"
 
-#include "composer.h"
-#include <lib/vterm/listener.h>
 #include "options.h"
+#include "composer.h"
+#include "session.h"
+
+#include <lib/vterm/listener.h>
 
 #include <std/dbg/assert.h>
 #include <std/lib/vector.h>
@@ -68,6 +70,22 @@ namespace {
         {InputActions::SelectTab7, {InputKey::Printable, InputSuper, '7'}},
         {InputActions::SelectTab8, {InputKey::Printable, InputSuper, '8'}},
         {InputActions::SelectTab9, {InputKey::Printable, InputSuper, '9'}},
+        // Pane splits, iTerm2/Ghostty style: Cmd-D divides side by side,
+        // Cmd-Shift-D stacks. Super+Alt+arrows steer focus between the
+        // panes, Super+Alt+Shift+brackets cycle them in layout order.
+        {InputActions::SplitVertical, {InputKey::Printable, InputSuper, 'd'}},
+        {InputActions::SplitHorizontal, {InputKey::Printable, InputSuper | InputShift, 'd'}},
+        {InputActions::ClosePane, {InputKey::Printable, InputSuper | InputAlt, 'w'}},
+        {InputActions::FocusPaneLeft, {InputKey::Left, InputSuper | InputAlt}},
+        {InputActions::FocusPaneRight, {InputKey::Right, InputSuper | InputAlt}},
+        {InputActions::FocusPaneUp, {InputKey::Up, InputSuper | InputAlt}},
+        {InputActions::FocusPaneDown, {InputKey::Down, InputSuper | InputAlt}},
+        {InputActions::FocusPanePrevious, {InputKey::Printable, InputSuper | InputAlt | InputShift, '['}},
+        {InputActions::FocusPanePrevious, {InputKey::Printable, InputSuper | InputAlt | InputShift, '{'}},
+        {InputActions::FocusPaneNext, {InputKey::Printable, InputSuper | InputAlt | InputShift, ']'}},
+        {InputActions::FocusPaneNext, {InputKey::Printable, InputSuper | InputAlt | InputShift, '}'}},
+        {InputActions::FocusPaneNext, {InputKey::Tab, InputSuper | InputAlt}},
+        {InputActions::FocusPanePrevious, {InputKey::Tab, InputSuper | InputAlt | InputShift}},
         // Plain Ctrl+L stays the shell's, on both platforms.
         {InputActions::Clear, {InputKey::Printable, InputSuper, 'l'}},
         // The -naturalEditing preset: the natural-text-editing chords of
@@ -95,6 +113,20 @@ namespace {
         {InputActions::NextTab, {InputKey::Printable, InputControl | InputShift, ']'}},
         {InputActions::NextTab, {InputKey::Printable, InputControl | InputShift, '}'}},
         {InputActions::Clear, {InputKey::Printable, InputControl | InputShift, 'l', 'L'}},
+        // Leave Ctrl-Shift-D available to terminal keyboard protocols.
+        {InputActions::SplitVertical, {InputKey::Printable, InputControl | InputShift, 'e'}},
+        {InputActions::SplitHorizontal, {InputKey::Printable, InputControl | InputShift | InputAlt, 'e'}},
+        {InputActions::ClosePane, {InputKey::Printable, InputControl | InputShift | InputAlt, 'w'}},
+        {InputActions::FocusPaneLeft, {InputKey::Left, InputControl | InputShift | InputAlt}},
+        {InputActions::FocusPaneRight, {InputKey::Right, InputControl | InputShift | InputAlt}},
+        {InputActions::FocusPaneUp, {InputKey::Up, InputControl | InputShift | InputAlt}},
+        {InputActions::FocusPaneDown, {InputKey::Down, InputControl | InputShift | InputAlt}},
+        {InputActions::FocusPanePrevious, {InputKey::Printable, InputControl | InputShift | InputAlt, '['}},
+        {InputActions::FocusPanePrevious, {InputKey::Printable, InputControl | InputShift | InputAlt, '{'}},
+        {InputActions::FocusPaneNext, {InputKey::Printable, InputControl | InputShift | InputAlt, ']'}},
+        {InputActions::FocusPaneNext, {InputKey::Printable, InputControl | InputShift | InputAlt, '}'}},
+        {InputActions::FocusPaneNext, {InputKey::Tab, InputControl | InputAlt}},
+        {InputActions::FocusPanePrevious, {InputKey::Tab, InputControl | InputAlt | InputShift}},
 #else
     #error Unsupported platform
 #endif
@@ -180,6 +212,16 @@ RegisteredBinding* InputBindingsImpl::find(const KeyInput& input) {
             continue;
         }
         if (sameChordKey(binding->input, input.key, input.baseCodepoint) && binding->input.modifiers == modifiers) {
+            // Without a sibling, forward navigation chords to the application.
+            if (composer_.sessions && composer_.sessions->visiblePaneCount() < 2 &&
+                (binding->listeners == &composer_.focusPaneLeftListeners ||
+                 binding->listeners == &composer_.focusPaneRightListeners ||
+                 binding->listeners == &composer_.focusPaneUpListeners ||
+                 binding->listeners == &composer_.focusPaneDownListeners ||
+                 binding->listeners == &composer_.focusPaneNextListeners ||
+                 binding->listeners == &composer_.focusPanePreviousListeners)) {
+                return nullptr;
+            }
             return binding;
         }
     }

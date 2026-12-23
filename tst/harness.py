@@ -559,6 +559,42 @@ class Shitty:
         """Close the session at index; a neighbour becomes active."""
         self.command(f"CLOSE_SESSION {index}")
 
+    def split_vertical(self):
+        """Split the focused pane side by side; the new pane focuses."""
+        self.command("SPLIT_VERTICAL")
+
+    def split_horizontal(self):
+        """Split the focused pane stacked; the new pane focuses."""
+        self.command("SPLIT_HORIZONTAL")
+
+    def close_pane(self):
+        """Close the focused pane; its sibling takes the space."""
+        self.command("CLOSE_PANE")
+
+    def focus_pane_left(self):
+        self.command("FOCUS_PANE_LEFT")
+
+    def focus_pane_right(self):
+        self.command("FOCUS_PANE_RIGHT")
+
+    def focus_pane_up(self):
+        self.command("FOCUS_PANE_UP")
+
+    def focus_pane_down(self):
+        self.command("FOCUS_PANE_DOWN")
+
+    def focus_pane_next(self):
+        self.command("FOCUS_PANE_NEXT")
+
+    def focus_pane_previous(self):
+        self.command("FOCUS_PANE_PREVIOUS")
+
+    def pane_state(self):
+        """(pane count, focused pane index) of the active tab."""
+        self.stream.write(b"PANE_STATE\n")
+        count, focused = self._readline().split()
+        return int(count), int(focused)
+
     def write_to(self, index, output):
         """Session index's shell produced bytes: they parse into that
         session's terminal whether or not it is the one shown."""

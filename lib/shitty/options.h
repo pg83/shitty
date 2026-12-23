@@ -37,6 +37,13 @@ enum class OptionSource {
     CmdLine
 };
 
+enum class TabPosition : u8 {
+    Top,
+    Bottom,
+    Left,
+    Right,
+};
+
 enum class OptionsLoad {
     Startup,
     Reload
@@ -75,6 +82,10 @@ struct Options {
     // parse time; the host adapter answers scheme policy from it.
     const Darts* uriSchemeTrie = nullptr;
     stl::StringView shell;
+    // The config file this snapshot loaded from (or would load from):
+    // -config, else $XDG_CONFIG_HOME/<id>/<id>.toml, else
+    // $HOME/.config/<id>/<id>.toml. Empty when neither resolved.
+    stl::StringView configPath;
     // -debug: append window/font/grid diagnostics to this file.
     stl::StringView debugTrace;
     OptionSource titleSource = OptionSource::NONE;
@@ -97,6 +108,8 @@ struct Options {
     // pty's foreground process name whenever the name changes and no
     // fresher application title replaces it.
     bool titleFallbackProcess = false;
+    // -tabPosition: which window edge carries the tab strip.
+    TabPosition tabPosition = TabPosition::Top;
     bool optical = false;
     bool showWraps = false;
     bool cursorKeepSelectionFg = false;

@@ -221,7 +221,7 @@ class TmuxRegressWindowOpsTest(unittest.TestCase):
             terminal.new_session()
             terminal.write(b"\x1b]2;second\x07")
             terminal.chord_prev_tab()
-            self.assertEqual(terminal.window_title(), "[1/2] first")
+            self.assertEqual(terminal.window_title(), "first")
 
 
 if __name__ == "__main__":

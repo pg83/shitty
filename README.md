@@ -19,6 +19,14 @@ The same terminal is built with two user-facing brands. `st` is Shitty;
 code and differ only in their name, application identity, config and public
 environment names, help/version text, desktop entry, and icon.
 
+## Appearance
+
+### Linux and Wayland
+
+Install GLib 2.68+ and the GTK 3 development package (`libgtk-3-dev` on Debian) before
+building to enable the Wayland controls. Click to
+select, middle-click to close, or use **+** to open a new tab.
+
 ## Performance
 
 100MB catted through the GUI on an Apple-silicon MacBook, every terminal
@@ -66,7 +74,7 @@ equalized setup from inside every terminal before measuring anything.
   a crash report.
 - **Unicode done right.** Cells are grapheme clusters, not codepoints:
   emoji sequences, variation selectors, combining marks, wide CJK.
-- **Self-contained.** One small binary, no windowing toolkit, fonts
+- **Self-contained.** One binary per brand with fonts
   embedded - it starts on a machine with no fonts installed at all.
 - **Locked down by default.** Applications cannot read selections or
   drive the host window unless explicitly allowed.
@@ -119,7 +127,26 @@ equalized setup from inside every terminal before measuring anything.
   separately gated and disabled by default.
 - Multiple independent PTY tabs in one window, with keyboard and direct-index
   navigation, per-tab titles, background-session isolation, and a clickable
-  title-bar tab strip on macOS.
+  tab strip on macOS and GTK-enabled Wayland builds.
+- tmux-style pane splits inside a tab: Cmd-D (Ctrl-Shift-E on Linux) divides
+  the focused pane side by side, Cmd-Shift-D (Ctrl-Alt-Shift-E) stacks it,
+  each pane running its own shell at its own size. Cmd+Alt+arrows move
+  focus on macOS and Ctrl+Alt+Shift+arrows on Linux. Ctrl+Alt+Tab cycles
+  panes on Linux, and closing a pane hands
+  its rectangle to its sibling. On macOS a right-click on a pane (when its
+  application has not taken the mouse) or on a tab in the title bar opens
+  the same actions as a menu.
+- Tabs can be renamed from the UI: double-click a tab (or use Rename Tab
+  in its right-click menu or the Tab app menu) and type; clearing the
+  name hands the label back to the shell's title. On macOS use **File** to open a tab,
+  **Tab** to navigate tabs, and **Pane** to split or move focus.
+  **Open Configuration File** opens the
+  TOML in your editor. Send SIGUSR1 to reload manual edits.
+- The tab strip can move off the title bar: `-tabPosition` (or
+  `tabPosition = "left"` in TOML) takes `top` (the native title bar),
+  `bottom`, `left` or `right`. The in-window edges reserve their own
+  thickness from the terminal grid, and like the title-bar strip they
+  appear once a second tab opens.
 - OSC 7 working-directory and OSC 133 semantic shell integration, OSC 9 and
   OSC 99 attention notifications, OSC 9;4 progress states, light/dark scheme
   reports, and in-band cell/pixel resize reports.
@@ -133,7 +160,7 @@ equalized setup from inside every terminal before measuring anything.
   reloads leave the current configuration active.
 - Lazy glyph rasterization, a persistent GPU glyph cache, damage-driven
   rendering, and transactional, flicker-free resize frames.
-- One self-contained binary per brand, no generic windowing toolkit, and
+- One binary per brand and
   conservative clipboard and host-window access policies by default.
 
 Shitty uses UTF-8 internally and exports `TERM=xterm-256color` to child
@@ -180,8 +207,7 @@ file paths work everywhere, whichever backend rasterizes them.
 
 Linux requires a working Vulkan driver and Wayland compositor at runtime.
 macOS uses the native Metal driver. The native window and event-loop layer is
-built from `ext/plt`; the terminal does not depend on a generic
-windowing toolkit.
+built from `ext/plt`. GTK 3 is optional on Linux and detected via pkg-config.
 
 The complete imported conformance suite additionally needs ncurses, Perl,
 and vttest.

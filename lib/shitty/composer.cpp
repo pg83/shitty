@@ -93,6 +93,15 @@ Composer::Composer(ObjPool* pool_, Brand& brand_)
     inputBindings->add(InputActions::WordRight, &wordRightListeners);
     inputBindings->add(InputActions::KillLine, &killLineListeners);
     inputBindings->add(InputActions::EraseWord, &eraseWordListeners);
+    inputBindings->add(InputActions::SplitVertical, &splitVerticalListeners);
+    inputBindings->add(InputActions::SplitHorizontal, &splitHorizontalListeners);
+    inputBindings->add(InputActions::ClosePane, &closePaneListeners);
+    inputBindings->add(InputActions::FocusPaneLeft, &focusPaneLeftListeners);
+    inputBindings->add(InputActions::FocusPaneRight, &focusPaneRightListeners);
+    inputBindings->add(InputActions::FocusPaneUp, &focusPaneUpListeners);
+    inputBindings->add(InputActions::FocusPaneDown, &focusPaneDownListeners);
+    inputBindings->add(InputActions::FocusPaneNext, &focusPaneNextListeners);
+    inputBindings->add(InputActions::FocusPanePrevious, &focusPanePreviousListeners);
     if (FontResolver* const resolver = createCoreTextFontResolver(*this)) {
         fontResolvers.pushBack(resolver);
     }
@@ -147,6 +156,10 @@ namespace {
     }
 }
 
+void Composer::publishAction(IntrusiveList& listeners) {
+    walk(listeners);
+}
+
 ComposerVtHost::ComposerVtHost(Composer& composer_)
     : composer(composer_)
 {
@@ -174,7 +187,38 @@ void ComposerVtHost::requestResize(u32 width, u32 height) {
 }
 
 void ComposerVtHost::requestResizeCells(u32 columns, u32 rows) {
-    requestResize(2u * composer.layout.borderPixels + columns * composer.geometry.cellPixelWidth, 2u * composer.layout.borderPixels + rows * composer.geometry.cellPixelHeight);
+    requestResize((u32)(composer.layout.insetLeft + composer.layout.insetRight) + 2u * composer.layout.borderPixels + columns * composer.geometry.cellPixelWidth, (u32)(composer.layout.insetTop + composer.layout.insetBottom) + 2u * composer.layout.borderPixels + rows * composer.geometry.cellPixelHeight);
+}
+
+void Composer::updateChromeInsets() {
+    // The strip reservation is kept in points by the chrome; pixels are
+    // derived here, at the scale the next grid is computed with. Cocoa passes zero for its native title bar.
+    const u16 stripPixels = tabStripThickness != 0 ? (u16)(tabStripThickness * contentScale + 0.5f) : 0;
+    layout.insetLeft = tabStripPosition == TabPosition::Left ? stripPixels : 0;
+    layout.insetRight = tabStripPosition == TabPosition::Right ? stripPixels : 0;
+    layout.insetBottom = tabStripPosition == TabPosition::Bottom ? stripPixels : 0;
+    layout.insetBottom += (u16)(statusThickness * contentScale + 0.5f);
+    layout.insetTop = tabStripPosition == TabPosition::Top ? stripPixels : 0;
+}
+
+void Composer::setTabStrip(TabPosition position, u16 thicknessPoints, u16 status) {
+    if (position == tabStripPosition && thicknessPoints == tabStripThickness && statusThickness == status) {
+        return;
+    }
+    statusThickness = status;
+    tabStripPosition = position;
+    tabStripThickness = thicknessPoints;
+    updateChromeInsets();
+    if (layout.pixelWidth != 0 && layout.pixelHeight != 0) {
+        resizeWindow(layout.pixelWidth, layout.pixelHeight);
+        if (window && geometry.cellPixelWidth && geometry.cellPixelHeight) {
+            const u32 w = layout.insetLeft + layout.insetRight + 2u * layout.borderPixels;
+            const u32 h = layout.insetTop + layout.insetBottom + 2u * layout.borderPixels;
+            window->requestMinimumSize(w + geometry.cellPixelWidth, h + geometry.cellPixelHeight);
+            window->requestResizeUnit(geometry.cellPixelWidth, geometry.cellPixelHeight, w, h);
+            window->requestFrame();
+        }
+    }
 }
 
 VtGridSize ComposerVtHost::gridSize(u32 width, u32 height) {
@@ -184,6 +228,7 @@ VtGridSize ComposerVtHost::gridSize(u32 width, u32 height) {
 void Composer::resizeWindow(u32 width, u32 height) {
     width = min(width, (u32)(UINT16_MAX));
     height = min(height, (u32)(UINT16_MAX));
+    updateChromeInsets();
     const VtGridSize grid = layout.gridSize(width, height, geometry.cellPixelWidth, geometry.cellPixelHeight);
     const bool moved = layout.resize(width, height, grid.columns * geometry.cellPixelWidth, grid.rows * geometry.cellPixelHeight);
     const bool resized = geometry.resizeCells(grid.columns, grid.rows, host);
@@ -271,6 +316,7 @@ void Composer::setContentScale(float scale) {
         return;
     }
     contentScale = scale;
+    updateChromeInsets();
     layout.borderPixels = scaledBorder(opts->border, contentScale);
     for (IntrusiveNode* node = contentScaleChangedListeners.mutFront(); node != contentScaleChangedListeners.mutEnd();) {
         Listener* const listener = static_cast<Listener*>(node);

@@ -305,14 +305,14 @@ class TabTest(unittest.TestCase):
             self.assertEqual(terminal.window_title(), "first")
             terminal.new_session()
             terminal.write(b"\x1b]2;second\x07")
-            self.assertEqual(terminal.window_title(), "[2/2] second")
+            self.assertEqual(terminal.window_title(), "second")
             # A background title change stays the background's until it
             # is shown; it must not clobber the window under another
             # session's index.
             terminal.write_to(0, b"\x1b]2;sneaky\x07")
-            self.assertEqual(terminal.window_title(), "[2/2] second")
+            self.assertEqual(terminal.window_title(), "second")
             terminal.chord_prev_tab()
-            self.assertEqual(terminal.window_title(), "[1/2] sneaky")
+            self.assertEqual(terminal.window_title(), "sneaky")
 
     def test_osc52_from_the_background_sets_the_clipboard(self):
         # Deliberate: a background shell may still own the clipboard,
