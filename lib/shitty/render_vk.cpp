@@ -12,6 +12,7 @@
 #include "composer.h"
 #include "font_pack.h"
 #include "span_shaper.h"
+#include "pane_dividers.h"
 #include "render_damage.h"
 
 #include <lib/vterm/utf8.h>
@@ -115,6 +116,7 @@ namespace {
         ~RendererImpl();
 
         bool update(const TerminalUpdate& update) override;
+        bool updatePanes(const PaneFrame* frames, size_t count) override;
         bool repaint() override;
         bool repaintFrame();
 
@@ -173,9 +175,14 @@ namespace {
             u32 hoveredLinkEnd;
             u32 updateCount;
             u32 cursorKeepSelectionFg;
+            // The focused pane's column range in window cells, left in the
+            // low half and right (exclusive) in the high half: a linear
+            // selection run must stop at the divider, not run across the
+            // sibling pane.
+            u32 paneColumns;
         };
 
-        static_assert(sizeof(PushConstants) == 120, "Vulkan push constant layout mismatch");
+        static_assert(sizeof(PushConstants) == 124, "Vulkan push constant layout mismatch");
 
         // The strip arenas mirrored on the device; append-only between
         // collections, so only the tail uploads each frame.
@@ -223,6 +230,9 @@ namespace {
         struct PresentationState {
             TerminalCursor cursor;
             Rect selection;
+            // The focused pane's column range in window cells, captured
+            // with the selection so the shader can bound the run.
+            u32 paneColumns = 0;
             Color selectionForeground;
             Color selectionBackground;
             u32 selectionColorMask = 0;
@@ -270,12 +280,21 @@ namespace {
         RenderDamage damage;
         u64 clearDamageGeneration = 0;
         Vector<GpuCell> cells;
+        Vector<u8> paneChangedScratch;
+        Vector<u8> paneIdentityScratch;
+        // The rects of the last presented batch, kept for the
+        // double-size line mapping in materializeUpdates().
+        Vector<PaneFrame> frameRects;
+        bool structureValid = false;
         Vector<VkBufferCopy> maskArenaCopies;
         Vector<VkBufferCopy> colorArenaCopies;
         Vector<ScreenRowSpan> spanScratch;
         TerminalCursor previousCursor;
         Rect previousSelection;
         Color clearBackground = composer.opts->vt.bg;
+        Color clearForeground = composer.opts->vt.fg;
+        Color clearPalette8 = composer.opts->vt.fg;
+        int lastFocusedIndex = -1;
         u32 previousHoveredHyperlink = 0;
         u32 previousHoveredLinkBegin = 0;
         u32 previousHoveredLinkEnd = 0;
@@ -332,10 +351,12 @@ namespace {
         void ensureArenaBuffer(ArenaBuffer& arena, size_t bytes);
         void stageArenaCopy(ArenaBuffer& arena, Vector<VkBufferCopy>& copies, const u8* data, size_t used);
         void stageArenaTails(SpanShaper& shaper, u32 generation);
-        void applySpanStrips(u32 rowIndex, const ScreenRowSpan& span);
-        void assignRowStrips(Screen& shapes, SpanShaper& shaper, u16 row);
-        void overrideOverlayStrips(SpanShaper& shaper, const TerminalUpdate& update);
-        u32 assignStrips(const TerminalUpdate& update, bool allRows);
+        void applySpanStrips(u32 rowIndex, const ScreenRowSpan& span, u16 columns);
+        void assignRowStrips(Screen& shapes, SpanShaper& shaper, u16 row, const PaneFrame& frame);
+        void overrideOverlayStrips(SpanShaper& shaper, const TerminalUpdate& update, const PaneFrame& frame);
+        u32 assignStrips(const TerminalUpdate& update, bool allRows, const PaneFrame& frame);
+        void fillSeparators(const PaneFrame* frames, size_t count);
+        const PaneFrame* paneAt(u32 column, u32 row) const;
         void resetArenaStaging();
         void recordArenaUploads(FrameResources& frame);
         void recordCommands(FrameResources& frame, u32 imageIndex, const PresentationState& state, u32 updateCount, bool clearOutput);
@@ -345,14 +366,14 @@ namespace {
         bool acquirePresentFrame(u32 width, u32 height, FrameResources*& frame, u32& imageIndex, bool& recreateAfterPresent);
         bool captureOutput(stl::Buffer& rgb, u32& width, u32& height) override;
         bool submitPresentFrame(u32 width, u32 height, FrameResources& frame, u32 imageIndex, bool recreateAfterPresent);
-        bool present(const TerminalUpdate& update);
+        bool presentPanes(const PaneFrame* frames, size_t count);
         u32 materializeUpdates(FrameResources& frame, u64 appliedGeneration, bool initialized);
         void materializeCells(const TerminalCell* input, GpuCell* output, u16 count, u8 lineAttribute, const TerminalColors& colors);
         void ensureDamageJournal(u32 rowCount);
         void appendDamage(u32 firstRow, u32 rowCount);
         void fullDamage();
         void collectDamage();
-        void capturePresentationState(const TerminalUpdate& update);
+        void capturePresentationState(const TerminalUpdate& update, const PaneFrame& frame);
 
         static u32 packColor(const Color& color);
         static bool sameSelection(const Rect& lhs, const Rect& rhs);
@@ -466,7 +487,6 @@ namespace {
         }
         raiseError(StringView(u8"Vulkan surface has no composite alpha mode"));
     }
-
 }
 
 CallRendererFontChanged::CallRendererFontChanged(RendererImpl* renderer_)
@@ -910,6 +930,7 @@ void RendererImpl::resetFontResources() {
     // occurs there, so everything re-uploads on the next frame.
     stripGeneration = 0;
     previousStateValid = false;
+    structureValid = false;
 }
 
 void RendererImpl::createDescriptors() {
@@ -1511,8 +1532,8 @@ void RendererImpl::stageArenaTails(SpanShaper& shaper, u32 generation) {
     stageArenaCopy(fontResources->color, colorArenaCopies, (const u8*)(shaper.spanColor()), colorUsed);
 }
 
-void RendererImpl::applySpanStrips(u32 rowIndex, const ScreenRowSpan& span) {
-    if (span.missing || span.end <= span.begin || span.end > cellColumns) {
+void RendererImpl::applySpanStrips(u32 rowIndex, const ScreenRowSpan& span, u16 columns) {
+    if (span.missing || span.end <= span.begin || span.end > columns) {
         return;
     }
     const u32 stride = (u32)(span.end - span.begin) * composer.geometry.cellPixelWidth;
@@ -1523,27 +1544,27 @@ void RendererImpl::applySpanStrips(u32 rowIndex, const ScreenRowSpan& span) {
     }
 }
 
-void RendererImpl::assignRowStrips(Screen& shapes, SpanShaper& shaper, u16 row) {
-    const u32 rowIndex = (u32)(row)*cellColumns;
+void RendererImpl::assignRowStrips(Screen& shapes, SpanShaper& shaper, u16 row, const PaneFrame& frame) {
+    const u32 rowIndex = ((u32)(frame.cellY) + (u32)(row)) * cellColumns + frame.cellX;
     GpuCell* const rowCells = cells.mutData() + rowIndex;
-    for (u16 column = 0; column < cellColumns; ++column) {
+    for (u16 column = 0; column < frame.columns; ++column) {
         rowCells[column].strip = stripNone;
         rowCells[column].stripStride = 0;
     }
     const ScreenRowRef rowRef = shapes.viewRow(row);
-    const size_t count = shaper.rowSpans(rowRef.cells, cellColumns, rowRef.id, spanScratch.mutData());
+    const size_t count = shaper.rowSpans(rowRef.cells, frame.columns, rowRef.id, spanScratch.mutData());
     for (size_t index = 0; index < count; ++index) {
-        applySpanStrips(rowIndex, spanScratch[index]);
+        applySpanStrips(rowIndex, spanScratch[index], frame.columns);
     }
 }
 
-void RendererImpl::overrideOverlayStrips(SpanShaper& shaper, const TerminalUpdate& update) {
+void RendererImpl::overrideOverlayStrips(SpanShaper& shaper, const TerminalUpdate& update, const PaneFrame& frame) {
     if (update.overlayCount == 0) {
         return;
     }
     // The preedit preview covers the underlying strips wholesale: its
     // blank cells hide the text below them.
-    const u32 rowIndex = (u32)(update.overlayRow) * cellColumns;
+    const u32 rowIndex = ((u32)(frame.cellY) + (u32)(update.overlayRow)) * cellColumns + frame.cellX;
     for (u32 index = 0; index < update.overlayCount; ++index) {
         GpuCell& cell = cells.mut(rowIndex + update.overlayColumn + index);
         cell.strip = stripNone;
@@ -1551,16 +1572,16 @@ void RendererImpl::overrideOverlayStrips(SpanShaper& shaper, const TerminalUpdat
     }
     const size_t count = shaper.shapeCells(update.overlayCells, update.overlayCount, update.overlayColumn, spanScratch.mutData());
     for (size_t index = 0; index < count; ++index) {
-        applySpanStrips(rowIndex, spanScratch[index]);
+        applySpanStrips(rowIndex, spanScratch[index], frame.columns);
     }
 }
 
-u32 RendererImpl::assignStrips(const TerminalUpdate& update, bool allRows) {
+u32 RendererImpl::assignStrips(const TerminalUpdate& update, bool allRows, const PaneFrame& frame) {
     Screen& shapes = *update.shapes;
     SpanShaper& shaper = *composer.shaper;
     spanScratch.clear();
-    spanScratch.grow(cellColumns);
-    while (spanScratch.length() < cellColumns) {
+    spanScratch.grow(frame.columns);
+    while (spanScratch.length() < frame.columns) {
         spanScratch.pushBack({});
     }
     // A shaping pass can collect the arenas and move every strip assigned
@@ -1570,19 +1591,86 @@ u32 RendererImpl::assignStrips(const TerminalUpdate& update, bool allRows) {
     for (;;) {
         generation = shaper.spanGeneration();
         if (everything) {
-            for (u16 row = 0; row < cellRows; ++row) {
-                assignRowStrips(shapes, shaper, row);
+            for (u16 row = 0; row < frame.rows; ++row) {
+                assignRowStrips(shapes, shaper, row, frame);
             }
         } else {
             for (size_t index = 0; index < update.rowCount; ++index) {
-                assignRowStrips(shapes, shaper, (u16)(update.rows[index].row));
+                assignRowStrips(shapes, shaper, (u16)(update.rows[index].row), frame);
             }
         }
-        overrideOverlayStrips(shaper, update);
+        overrideOverlayStrips(shaper, update, frame);
         if (generation == shaper.spanGeneration()) {
             return generation;
         }
         everything = true;
+    }
+}
+
+const PaneFrame* RendererImpl::paneAt(u32 column, u32 row) const {
+    for (size_t index = 0; index < frameRects.length(); ++index) {
+        const PaneFrame& frame = frameRects[index];
+        if (column >= frame.cellX && column < frame.cellX + frame.columns && row >= frame.cellY && row < frame.cellY + frame.rows) {
+            return &frame;
+        }
+    }
+    return nullptr;
+}
+
+namespace {
+    static Color blendDivider(Color foreground, Color background, u32 foreground255) {
+        return {
+            (u8)(((u32)(foreground.red) * foreground255 + (u32)(background.red) * (255 - foreground255)) / 255),
+            (u8)(((u32)(foreground.green) * foreground255 + (u32)(background.green) * (255 - foreground255)) / 255),
+            (u8)(((u32)(foreground.blue) * foreground255 + (u32)(background.blue) * (255 - foreground255)) / 255),
+        };
+    }
+}
+
+void RendererImpl::fillSeparators(const PaneFrame* frames, size_t count) {
+    // Cells no pane covers draw as the divider between splits: a thin
+    // box-drawing line through the separator cell - a vertical stroke,
+    // horizontal stroke or cross where a vertical separator column
+    // meets a horizontal separator row -
+    // in the theme's palette colour 8 blended toward the background
+    // (the foreground when a scheme gives colour 8 the background
+    // itself); beside the focused pane the blend runs brighter, in the
+    // theme foreground. The rest of the cell stays padding colour, so
+    // a split costs a stroke of ink, not a character cell. Cells with
+    // no pane neighbour at all are plain padding.
+    const Color dividerBase = clearPalette8 == clearBackground ? clearForeground : clearPalette8;
+    const Color divider = blendDivider(dividerBase, clearBackground, 180);
+    const Color dividerActive = blendDivider(clearForeground, clearBackground, 170);
+    const PaneFrame* focused = nullptr;
+    for (size_t index = 0; index < count; ++index) {
+        if (frames[index].focused) {
+            focused = &frames[index];
+            break;
+        }
+    }
+    const auto coveredAt = [&](int column, int row) {
+        return column >= 0 && row >= 0 && column < (int)(cellColumns) && row < (int)(cellRows) && paneCoversAny(frames, count, column, row);
+    };
+    GpuCell padding;
+    padding.background = packColor(clearBackground);
+    padding.foreground = padding.background;
+    for (u32 row = 0; row < cellRows; ++row) {
+        for (u32 column = 0; column < cellColumns; ++column) {
+            if (coveredAt((int)(column), (int)(row))) {
+                continue;
+            }
+            const bool vertical = paneSeparatorColumn(frames, count, (int)(column));
+            const bool horizontal = paneSeparatorRow(frames, count, (int)(row));
+            if (!vertical && !horizontal) {
+                cells.mut(row * cellColumns + column) = padding;
+                continue;
+            }
+            const bool touchesFocused = focused != nullptr && paneBesideFocused(*focused, (int)(column), (int)(row));
+            GpuCell separator = padding;
+            separator.codepoint = vertical && horizontal ? 0x253c : vertical ? 0x2502 : 0x2500;
+            separator.foreground = packColor(touchesFocused ? dividerActive : divider);
+            cells.mut(row * cellColumns + column) = separator;
+        }
     }
 }
 
@@ -1643,9 +1731,16 @@ void RendererImpl::collectDamage() {
     damage.collect(applied);
 }
 
-void RendererImpl::capturePresentationState(const TerminalUpdate& update) {
+void RendererImpl::capturePresentationState(const TerminalUpdate& update, const PaneFrame& frame) {
     presentationState.cursor = update.cursor;
+    presentationState.cursor.posX += (i32)(frame.cellX);
+    presentationState.cursor.posY += (i32)(frame.cellY);
     presentationState.selection = update.snappedSelection;
+    presentationState.selection.tl.x += (i32)(frame.cellX);
+    presentationState.selection.tl.y += (i32)(frame.cellY);
+    presentationState.selection.br.x += (i32)(frame.cellX);
+    presentationState.selection.br.y += (i32)(frame.cellY);
+    presentationState.paneColumns = packPaneColumns(frame);
     presentationState.selectionForeground = update.selectionForeground;
     presentationState.selectionBackground = update.selectionBackground;
     presentationState.selectionColorMask = update.selectionColorMask;
@@ -1678,10 +1773,10 @@ u32 RendererImpl::materializeUpdates(FrameResources& frame, u64 appliedGeneratio
         }
         epochs[row] = updateEpoch;
         const u32 rowIndex = row * cellColumns;
-        const u8 lineAttribute = (u8)(cells[rowIndex].lineAttribute);
         for (u32 column = 0; column < cellColumns; ++column) {
             const u32 sourceIndex = rowIndex + column;
             GpuCell cell = cells[sourceIndex];
+            const u8 lineAttribute = (u8)(cell.lineAttribute);
             if (lineAttribute == 0) {
                 if ((cell.attributes & gpuDoubleWidth) != 0 && (column + 1 >= cellColumns || (cells[sourceIndex + 1].attributes & gpuDoubleWidthContinuation) == 0)) {
                     cell.attributes &= ~gpuDoubleWidth;
@@ -1691,14 +1786,20 @@ u32 RendererImpl::materializeUpdates(FrameResources& frame, u64 appliedGeneratio
                 continue;
             }
             // A double-size line draws each source cell into two output
-            // cells; the right half of the row has no output.
-            const u32 firstColumn = column * 2;
-            if (firstColumn >= cellColumns) {
-                break;
+            // cells; the right half of the row has no output. The mapping
+            // is pane-local, so wide text cannot spill into a neighbour.
+            const PaneFrame* const pane = paneAt(column, row);
+            if (pane == nullptr) {
+                continue;
+            }
+            const u32 localColumn = column - pane->cellX;
+            const u32 firstColumn = pane->cellX + localColumn * 2;
+            if (localColumn * 2 >= pane->columns) {
+                continue;
             }
             STD_ASSERT(gpuUpdateCount < cellCount);
             gpuUpdates[gpuUpdateCount++] = {sourceIndex, rowIndex + firstColumn, cell};
-            if (firstColumn + 1 < cellColumns) {
+            if (localColumn * 2 + 1 < pane->columns) {
                 STD_ASSERT(gpuUpdateCount < cellCount);
                 gpuUpdates[gpuUpdateCount++] = {sourceIndex, rowIndex + firstColumn + 1, cell};
             }
@@ -1795,6 +1896,7 @@ void RendererImpl::recordCommands(FrameResources& frame, u32 imageIndex, const P
             state.hoveredLinkEnd,
             updateCount,
             composer.opts->cursorKeepSelectionFg ? 1u : 0u,
+            state.paneColumns,
         };
         vkCmdBindPipeline(frame.commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         vkCmdBindDescriptorSets(frame.commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &frame.descriptorSet, 0, nullptr);
@@ -1994,11 +2096,11 @@ bool RendererImpl::repaintFrame() {
     return presented;
 }
 
-bool RendererImpl::present(const TerminalUpdate& update) {
+bool RendererImpl::presentPanes(const PaneFrame* frames, size_t count) {
     const u32 width = composer.layout.pixelWidth;
     const u32 height = composer.layout.pixelHeight;
     const size_t cellCount = (size_t)(composer.geometry.columns) * composer.geometry.rows;
-    if (cellCount == 0 || width == 0 || height == 0) {
+    if (count == 0 || cellCount == 0 || width == 0 || height == 0) {
         return false;
     }
 
@@ -2009,26 +2111,82 @@ bool RendererImpl::present(const TerminalUpdate& update) {
     if (chain->swapchain == VK_NULL_HANDLE) {
         return false;
     }
-    if (update.colors == nullptr) {
+    size_t focusedIndex = 0;
+    for (size_t index = 0; index < count; ++index) {
+        if (frames[index].focused) {
+            focusedIndex = index;
+            break;
+        }
+    }
+    const PaneFrame& focusedFrame = frames[focusedIndex];
+    const TerminalUpdate* const focusedUpdate = focusedFrame.update;
+    if (focusedUpdate != nullptr && focusedUpdate->colors == nullptr) {
         return false;
     }
 
-    const bool shapeChanged = cellColumns != composer.geometry.columns || cellRows != composer.geometry.rows;
-    if (shapeChanged) {
-        // A reshaped grid needs every row before the retained cells mean
-        // anything.
-        if (update.rowCount != composer.geometry.rows) {
+    const bool windowChanged = !structureValid || cellColumns != composer.geometry.columns || cellRows != composer.geometry.rows || cells.length() != cellCount;
+    // A pane whose rectangle moved or resized needs every row before
+    // its retained cells mean anything; a pane that kept its rectangle
+    // redraws from retention. Demanding full rows from every pane after
+    // any structural change would reject forever: closing one pane
+    // leaves the others' rectangles (and terminals) untouched, so they
+    // never re-emit.
+    Vector<u8>& paneChanged = paneChangedScratch;
+    paneChanged.clear();
+    paneChanged.zero(count);
+    Vector<u8>& paneIdentity = paneIdentityScratch;
+    paneIdentity.clear();
+    paneIdentity.zero(count);
+    bool anyPaneChanged = false;
+    for (size_t index = 0; index < count; ++index) {
+        const PaneFrame& frame = frames[index];
+        // A rect outside the window grid would write past the retained
+        // cells; refuse the frame instead of corrupting memory.
+        if ((u32)(frame.cellX) + frame.columns > composer.geometry.columns || (u32)(frame.cellY) + frame.rows > composer.geometry.rows) {
             return false;
         }
-        for (size_t index = 0; index < update.rowCount; ++index) {
-            if (update.rows[index].cells == nullptr || update.rows[index].row != index) {
+        const PaneFrame* const previous = index < frameRects.length() ? &frameRects[index] : nullptr;
+        // A different pane in this slot: its retained cells describe
+        // the previous occupant. Unlike a moved/resized rectangle this
+        // demands no full rows - the session re-exposes the new
+        // occupant on the structural change that moved it here, and
+        // until its rows land the slot blanks below rather than
+        // presenting another terminal's text.
+        if (previous != nullptr && previous->paneId != 0 && frame.paneId != 0 && previous->paneId != frame.paneId) {
+            paneIdentity.mut(index) = 1;
+        }
+        const bool changed = windowChanged || previous == nullptr || previous->columns != frame.columns || previous->rows != frame.rows || previous->cellX != frame.cellX || previous->cellY != frame.cellY;
+        paneChanged.mut(index) = changed ? 1 : 0;
+        anyPaneChanged = anyPaneChanged || changed || paneIdentity[index] != 0;
+        if (!changed) {
+            continue;
+        }
+        if (frame.update == nullptr || frame.update->colors == nullptr || frame.update->rowCount != frame.rows) {
+            return false;
+        }
+        for (size_t rowAt = 0; rowAt < frame.update->rowCount; ++rowAt) {
+            if (frame.update->rows[rowAt].cells == nullptr || frame.update->rows[rowAt].row != rowAt) {
+                return false;
+            }
+        }
+    }
+    for (size_t index = 0; index < count; ++index) {
+        const PaneFrame& frame = frames[index];
+        if (frame.update == nullptr) {
+            continue;
+        }
+        if (frame.update->colors == nullptr) {
+            return false;
+        }
+        for (size_t rowAt = 0; rowAt < frame.update->rowCount; ++rowAt) {
+            if (frame.update->rows[rowAt].cells == nullptr || frame.update->rows[rowAt].row >= frame.rows) {
                 return false;
             }
         }
     }
 
     resetArenaStaging();
-    if (shapeChanged) {
+    if (windowChanged) {
         damage.begin = 0;
         damage.count = 0;
         ensureDamageJournal(composer.geometry.rows);
@@ -2040,23 +2198,105 @@ bool RendererImpl::present(const TerminalUpdate& update) {
         }
         cellColumns = composer.geometry.columns;
         cellRows = composer.geometry.rows;
+        structureValid = true;
     } else {
         ensureDamageJournal(cellRows);
     }
-    for (size_t index = 0; index < update.rowCount; ++index) {
-        const TerminalRow& row = update.rows[index];
-        STD_ASSERT(row.cells != nullptr);
-        STD_ASSERT(row.row < cellRows);
-        materializeCells(row.cells, cells.mutData() + (size_t)(row.row) * cellColumns, cellColumns, row.lineAttribute, *update.colors);
+    frameRects.clear();
+    for (size_t index = 0; index < count; ++index) {
+        frameRects.pushBack(frames[index]);
     }
-    const bool overlayValid = update.overlayCount != 0 && update.overlayCells != nullptr && update.overlayRow < cellRows && (size_t)(update.overlayColumn) + update.overlayCount <= cellColumns;
-    if (overlayValid) {
-        // The preview covers the row content beneath it.
-        materializeCells(update.overlayCells, cells.mutData() + (size_t)(update.overlayRow) * cellColumns + update.overlayColumn, update.overlayCount, 0, *update.colors);
+    // The padding follows the live default background (OSC 11); a change
+    // needs a full clear, not just cell repaints.
+    const bool backgroundChanged = focusedUpdate != nullptr && !(clearBackground == focusedUpdate->colors->defaultBackground);
+    if (focusedUpdate != nullptr) {
+        clearBackground = focusedUpdate->colors->defaultBackground;
+        clearForeground = focusedUpdate->colors->defaultForeground;
+        clearPalette8 = focusedUpdate->colors->palette[8];
     }
+    fillSeparators(frames, count);
+    // Slots a different pane now owns: blank the previous occupant's
+    // cells before this frame's rows materialize over them.
+    for (size_t index = 0; index < count; ++index) {
+        if (paneIdentity[index] == 0) {
+            continue;
+        }
+        const PaneFrame& frame = frames[index];
+        for (u32 rowAt = 0; rowAt < frame.rows; ++rowAt) {
+            const u32 destRow = ((u32)(frame.cellY) + rowAt) * cellColumns + frame.cellX;
+            for (u16 column = 0; column < frame.columns; ++column) {
+                cells.mut(destRow + column) = GpuCell{};
+            }
+        }
+    }
+    const u32 generationAtStart = composer.shaper != nullptr ? composer.shaper->spanGeneration() : stripGeneration;
+    for (size_t index = 0; index < count; ++index) {
+        const PaneFrame& frame = frames[index];
+        if (frame.update == nullptr) {
+            continue;
+        }
+        const TerminalUpdate& update = *frame.update;
+        for (size_t rowAt = 0; rowAt < update.rowCount; ++rowAt) {
+            const TerminalRow& row = update.rows[rowAt];
+            STD_ASSERT(row.cells != nullptr);
+            STD_ASSERT(row.row < frame.rows);
+            const u32 destRow = ((u32)(frame.cellY) + (u32)(row.row)) * cellColumns + frame.cellX;
+            materializeCells(row.cells, cells.mutData() + destRow, frame.columns, row.lineAttribute, *update.colors);
+        }
+        const bool overlayValid = update.overlayCount != 0 && update.overlayCells != nullptr && update.overlayRow < frame.rows && (size_t)(update.overlayColumn) + update.overlayCount <= frame.columns;
+        if (overlayValid) {
+            // The preview covers the row content beneath it.
+            const u32 destRow = ((u32)(frame.cellY) + (u32)(update.overlayRow)) * cellColumns + frame.cellX + update.overlayColumn;
+            materializeCells(update.overlayCells, cells.mutData() + destRow, update.overlayCount, 0, *update.colors);
+        }
+    }
+    // One shared shaper serves every pane: shaping a later pane can
+    // collect the arenas and move the strips an earlier pane was just
+    // assigned, so redo the shaping pass over every pane until a whole
+    // pass completes within one generation (assignStrips already
+    // closes its own pane within one generation; this closes the
+    // frame).
     u32 arenaGeneration = stripGeneration;
-    if (update.shapes != nullptr && composer.shaper != nullptr) {
-        arenaGeneration = assignStrips(update, shapeChanged || !previousStateValid);
+    bool shaped = false;
+    if (composer.shaper != nullptr) {
+        u32 passBegin;
+        bool firstPass = true;
+        do {
+            passBegin = composer.shaper->spanGeneration();
+            shaped = false;
+            for (size_t index = 0; index < count; ++index) {
+                const PaneFrame& frame = frames[index];
+                if (frame.update == nullptr || frame.update->shapes == nullptr) {
+                    continue;
+                }
+                const bool allRows = !firstPass || paneChanged[index] != 0 || paneIdentity[index] != 0 || !previousStateValid;
+                arenaGeneration = assignStrips(*frame.update, allRows, frame);
+                shaped = true;
+            }
+            firstPass = false;
+        } while (shaped && passBegin != composer.shaper->spanGeneration());
+    }
+    if (shaped && composer.shaper->spanGeneration() != generationAtStart) {
+        // The collection above also stranded the strip offsets of any
+        // pane that carried no shapes this frame: its retained cells
+        // point into the dead arena. Ask those terminals for a full
+        // expose and refuse this frame before anything presents; the
+        // caller retries with their rows present and the pass above
+        // binds every pane fresh. (No terminal to ask - a synthetic
+        // frame - accepts the frame rather than rejecting it forever.)
+        bool stranded = false;
+        for (size_t index = 0; index < count; ++index) {
+            const PaneFrame& frame = frames[index];
+            if ((frame.update == nullptr || frame.update->shapes == nullptr) && frame.terminal != nullptr) {
+                frame.terminal->activate();
+                stranded = true;
+            }
+        }
+        if (stranded) {
+            return false;
+        }
+    }
+    if (shaped) {
         stageArenaTails(*composer.shaper, arenaGeneration);
     }
     const bool stripsMoved = arenaGeneration != stripGeneration;
@@ -2069,21 +2309,27 @@ bool RendererImpl::present(const TerminalUpdate& update) {
         }
         chain->outputGeneration = 0;
     }
-    const bool selectionChanged = previousStateValid && (!sameSelection(update.snappedSelection, previousSelection) || previousHoveredLinkBegin != update.hoveredLinkBegin || previousHoveredLinkEnd != update.hoveredLinkEnd);
-    const bool globalPresentationChanged = previousStateValid && (presentationState.screenReverse != update.screenReverse || !(presentationState.selectionForeground == update.selectionForeground) || !(presentationState.selectionBackground == update.selectionBackground) || presentationState.selectionColorMask != update.selectionColorMask);
-    // The padding follows the live default background (OSC 11); a change
-    // needs a full clear, not just cell repaints.
-    const bool backgroundChanged = !(clearBackground == update.colors->defaultBackground);
-    clearBackground = update.colors->defaultBackground;
-    if (shapeChanged || !previousStateValid || globalPresentationChanged || backgroundChanged || stripsMoved) {
+    Rect currentSelection;
+    if (focusedUpdate != nullptr) {
+        currentSelection = focusedUpdate->snappedSelection;
+        currentSelection.tl.x += (i32)(focusedFrame.cellX);
+        currentSelection.tl.y += (i32)(focusedFrame.cellY);
+        currentSelection.br.x += (i32)(focusedFrame.cellX);
+        currentSelection.br.y += (i32)(focusedFrame.cellY);
+    }
+    const bool selectionChanged = focusedUpdate != nullptr && previousStateValid && (!sameSelection(currentSelection, previousSelection) || previousHoveredLinkBegin != focusedUpdate->hoveredLinkBegin || previousHoveredLinkEnd != focusedUpdate->hoveredLinkEnd);
+    const bool globalPresentationChanged = focusedUpdate != nullptr && previousStateValid && (presentationState.screenReverse != focusedUpdate->screenReverse || !(presentationState.selectionForeground == focusedUpdate->selectionForeground) || !(presentationState.selectionBackground == focusedUpdate->selectionBackground) || presentationState.selectionColorMask != focusedUpdate->selectionColorMask);
+    const bool focusChanged = (int)(focusedIndex) != lastFocusedIndex;
+    if (windowChanged || anyPaneChanged || !previousStateValid || globalPresentationChanged || backgroundChanged || stripsMoved || focusChanged) {
         fullDamage();
-        if (shapeChanged || backgroundChanged) {
+        if (windowChanged || backgroundChanged) {
             clearDamageGeneration = damage.generation;
         }
     } else {
         if (selectionChanged) {
             // Repaint only the rows the old and new selections cover: a
-            // drag must not repaint the whole grid every frame.
+            // drag must not repaint the whole window grid every frame.
+            // Previous and current selections are window coordinates.
             const auto damageSelectionRows = [&](const Rect& selection) {
                 const i32 firstRow = max(selection.tl.y, 0);
                 const i32 lastRow = min<i32>(selection.br.y, (i32)(cellRows)-1);
@@ -2093,22 +2339,23 @@ bool RendererImpl::present(const TerminalUpdate& update) {
                 appendDamage((u32)(firstRow), (u32)(lastRow - firstRow + 1));
             };
             damageSelectionRows(previousSelection);
-            damageSelectionRows(update.snappedSelection);
-            const auto damageLinkSpan = [&](u32 begin, u32 end) {
-                if (begin < end && end <= cellCount) {
-                    const u32 firstRow = begin / cellColumns;
-                    const u32 lastRow = (end - 1) / cellColumns;
-                    appendDamage(firstRow, lastRow - firstRow + 1);
-                }
-            };
-            damageLinkSpan(previousHoveredLinkBegin, previousHoveredLinkEnd);
-            damageLinkSpan(update.hoveredLinkBegin, update.hoveredLinkEnd);
+            damageSelectionRows(currentSelection);
+            // Hovered links are pane-local spans; repainting the focused
+            // pane's rows covers both the old and the new span.
+            appendDamage(focusedFrame.cellY, focusedFrame.rows);
         }
-        for (size_t index = 0; index < update.rowCount; ++index) {
-            appendDamage(update.rows[index].row, 1);
-        }
-        if (overlayValid) {
-            appendDamage(update.overlayRow, 1);
+        for (size_t index = 0; index < count; ++index) {
+            const PaneFrame& frame = frames[index];
+            if (frame.update == nullptr) {
+                continue;
+            }
+            for (size_t rowAt = 0; rowAt < frame.update->rowCount; ++rowAt) {
+                appendDamage((u32)(frame.cellY) + (u32)(frame.update->rows[rowAt].row), 1);
+            }
+            const TerminalUpdate& update = *frame.update;
+            if (update.overlayCount != 0 && update.overlayCells != nullptr && update.overlayRow < frame.rows && (size_t)(update.overlayColumn) + update.overlayCount <= frame.columns) {
+                appendDamage((u32)(frame.cellY) + (u32)(update.overlayRow), 1);
+            }
         }
 
         const auto appendCursor = [&](const TerminalCursor& cursor) {
@@ -2117,17 +2364,22 @@ bool RendererImpl::present(const TerminalUpdate& update) {
             }
         };
         appendCursor(previousCursor);
-        appendCursor(update.cursor);
+        if (focusedUpdate != nullptr) {
+            TerminalCursor current = focusedUpdate->cursor;
+            current.posX += (i32)(focusedFrame.cellX);
+            current.posY += (i32)(focusedFrame.cellY);
+            appendCursor(current);
+        }
 
-        if (previousHoveredHyperlink != update.hoveredHyperlink) {
+        if (focusedUpdate != nullptr && previousHoveredHyperlink != focusedUpdate->hoveredHyperlink) {
             for (u32 index = 0; index < cellCount; ++index) {
                 const u32 hyperlink = cells[index].hyperlink;
-                if (hyperlink == previousHoveredHyperlink || hyperlink == update.hoveredHyperlink) {
+                if (hyperlink == previousHoveredHyperlink || hyperlink == focusedUpdate->hoveredHyperlink) {
                     appendDamage(index / cellColumns, 1);
                 }
             }
         }
-        if (presentationState.blinkVisible != update.blinkVisible) {
+        if (focusedUpdate != nullptr && presentationState.blinkVisible != focusedUpdate->blinkVisible) {
             for (u32 index = 0; index < cellCount; ++index) {
                 if ((cells[index].attributes & gpuBlink) != 0) {
                     appendDamage(index / cellColumns, 1);
@@ -2143,24 +2395,41 @@ bool RendererImpl::present(const TerminalUpdate& update) {
         return false;
     }
 
-    capturePresentationState(update);
+    if (focusedUpdate != nullptr) {
+        capturePresentationState(*focusedUpdate, focusedFrame);
+    }
 
     recordFrame(*frame, imageIndex);
-    previousCursor = update.cursor;
-    previousSelection = update.snappedSelection;
-    previousHoveredHyperlink = update.hoveredHyperlink;
-    previousHoveredLinkBegin = update.hoveredLinkBegin;
-    previousHoveredLinkEnd = update.hoveredLinkEnd;
+    if (focusedUpdate != nullptr) {
+        previousCursor = presentationState.cursor;
+        previousSelection = presentationState.selection;
+        previousHoveredHyperlink = focusedUpdate->hoveredHyperlink;
+        previousHoveredLinkBegin = focusedUpdate->hoveredLinkBegin;
+        previousHoveredLinkEnd = focusedUpdate->hoveredLinkEnd;
+    }
     previousStateValid = true;
+    lastFocusedIndex = (int)(focusedIndex);
     const bool presented = submitPresentFrame(width, height, *frame, imageIndex, recreateAfterPresent);
     collectDamage();
     return presented;
 }
 
 bool RendererImpl::update(const TerminalUpdate& update) {
+    const PaneFrame frame{
+        .update = &update,
+        .columns = composer.geometry.columns,
+        .rows = composer.geometry.rows,
+        .cellX = 0,
+        .cellY = 0,
+        .focused = true,
+    };
+    return updatePanes(&frame, 1);
+}
+
+bool RendererImpl::updatePanes(const PaneFrame* frames, size_t count) {
     for (;;) {
         try {
-            return present(update);
+            return presentPanes(frames, count);
         } catch (const SurfaceLost&) {
             // See repaint(): mark dead, frame() rebuilds pool and renderer.
             composer.renderer = nullptr;

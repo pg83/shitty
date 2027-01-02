@@ -37,6 +37,7 @@ namespace {
         FontFace* resolve(const FontRequest& request) override;
         FontFace* resolveCluster(const u32* codepoints, size_t count, FontPlane plane) override;
 
+        void clearCache() noexcept override;
         bool initialize();
         void resolveSource(StringView family, FontStyle style, FontSource& source);
         bool matchedFamily(FcPattern* match, StringView family);
@@ -66,8 +67,13 @@ FontconfigResolverImpl::FontconfigResolverImpl(Composer& composer)
 }
 
 FontconfigResolverImpl::~FontconfigResolverImpl() noexcept {
+    clearCache();
+}
+
+void FontconfigResolverImpl::clearCache() noexcept {
     if (config_ != nullptr) {
         FcConfigDestroy(config_);
+        config_ = nullptr;
     }
 }
 

@@ -12,7 +12,11 @@
 #include <std/str/view.h>
 #include <std/mem/obj_pool.h>
 
+#include <errno.h>
 #include <signal.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#include <std/lib/buffer.h>
 #include <plt/input.h>
 #include <plt/poller.h>
 #include <plt/window.h>
@@ -110,7 +114,7 @@ STD_TEST_SUITE(ApplicationProduction) {
         char execute[] = "-e";
         char shell[] = "/bin/sh";
         char commandFlag[] = "-c";
-        char script[] = "IFS= read -r line; printf '\\033]2;orchestrated\\007seen:%s\\n' \"$line\"";
+        char script[] = "IFS= read -r line; printf '\\033]2;orchestrated:%s\\007seen:%s\\n' \"$$\" \"$line\"";
         char* argv[] = {
             program,
             config,
@@ -141,6 +145,16 @@ STD_TEST_SUITE(ApplicationProduction) {
 
         auto& window = static_cast<plt::WindowHeadless&>(*composer.window);
         STD_INSIST(window.presentedFrame().generation == 1);
-        STD_INSIST(window.title() == StringView(u8"orchestrated"));
+        // PTY EOF can precede SIGCHLD. If the application leaves its event
+        // loop first, reap this shell before another PTY test calls waitpid.
+        Buffer title(window.title());
+        int pid = 0;
+        char trailing = 0;
+        STD_INSIST(sscanf(title.cStr(), "orchestrated:%d%c", &pid, &trailing) == 1 && pid > 0);
+        pid_t reaped;
+        do {
+            reaped = waitpid(pid, nullptr, 0);
+        } while (reaped < 0 && errno == EINTR);
+        STD_INSIST(reaped == pid || (reaped < 0 && errno == ECHILD));
     }
 }

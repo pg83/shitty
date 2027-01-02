@@ -78,6 +78,14 @@ layout (push_constant) uniform PushConstants
    uint hoveredLinkEnd;
    uint updateCount;
    uint cursorKeepSelectionFg;
+   // The focused pane's column range in window cells, packed as two u16:
+   // left in the low half, right (exclusive) in the high half. The
+   // selection rect arrives shifted by the pane origin but keeps its
+   // pane-local extent, so a linear run's open rows need the pane's own
+   // x bounds to stop at the divider instead of crossing into the
+   // neighbour pane. Packed in one word to stay inside Vulkan's 128-byte
+   // minimum push-constant budget.
+   uint paneColumns;
 } parameters;
 
 vec3 unpackColor (uint color)
@@ -99,6 +107,17 @@ void storePixel (ivec2 position, vec3 color)
 
 bool selectedCoordinate (ivec2 cellPosition)
 {
+   // The selection rect arrives pane-local, shifted by the pane origin,
+   // while cellPosition is a window cell. A linear run covers every cell
+   // between its row endpoints, and that "whole row" means the focused
+   // pane's row, not the window's - without this bound the run paints
+   // straight across the separator into the sibling pane. This is the
+   // CPU mirror of selectionCovers() in pane_dividers.cpp.
+   int paneLeft = int (parameters.paneColumns & 0xffffu);
+   int paneRight = int (parameters.paneColumns >> 16);
+   if (cellPosition.x < paneLeft || cellPosition.x >= paneRight)
+      return false;
+
    if (parameters.rectangularSelection != 0)
    {
       return cellPosition.y >= parameters.selectionTop &&

@@ -53,15 +53,20 @@ static int ready(void) {
 }
 
 static int wait_for_winsize(void) {
-    /* A handler and pause, not sigprocmask and sigwait: on xnu a
-     * blocked SIGWINCH never wakes sigwait, while an ordinary handler
-     * receives it - measured with tst/pty_probe.c on real hardware. */
-    if (arm_signal(SIGWINCH) != 0 || ready() != 0) {
+    /* Block before announcing readiness so a resize between the flag
+     * check and sleep cannot be lost. sigsuspend atomically unmasks the
+     * signal and waits with the ordinary handler required by Darwin. */
+    sigset_t blocked, waiting;
+    if (sigemptyset(&blocked) != 0 || sigaddset(&blocked, SIGWINCH) != 0 ||
+        sigprocmask(SIG_BLOCK, &blocked, &waiting) != 0 || sigdelset(&waiting, SIGWINCH) != 0 ||
+        arm_signal(SIGWINCH) != 0 || ready() != 0) {
         return 1;
     }
+    alarm(15);
     while (!signal_seen) {
-        pause();
+        sigsuspend(&waiting);
     }
+    alarm(0);
     struct winsize size;
     if (ioctl(STDIN_FILENO, TIOCGWINSZ, &size) != 0) {
         return 1;

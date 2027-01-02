@@ -184,7 +184,10 @@ if linux:
     vulkan = pkg_config("vulkan")
     # Nothing injects these into LDFLAGS outside the Nix shell; the
     # Linux backend has to ask for them itself (issue 66).
-    wayland_backend = pkg_config("wayland-client", "xkbcommon")
+    gtk_ui = pkg_config("gtk+-3.0", "glib-2.0 >= 2.68", required=False)
+    if gtk_ui:
+        build.cppflags += ["-DHAVE_WAYLAND_UI=1"]
+    wayland_backend = pkg_config("wayland-client", "xkbcommon", *(["gtk+-3.0"] if gtk_ui else []))
     wayland_backend.ldflags += ["-lrt"]
     build.cppflags += ["-DHAVE_VULKAN_WAYLAND=1"]
 
@@ -3867,6 +3870,24 @@ vterm_boundary = command(
 )
 
 add_test(production_surface, pretty_binary_branding, vterm_boundary, instrumented=False)
+if darwin:
+    cocoa_tab_rename = program(
+        name="cocoa_tab_rename",
+        output="$(B)/cocoa_tab_rename",
+        srcs=["$(S)/tst/cocoa_tab_rename.mm"],
+        deps=[libshitty],
+    )
+    add_test(command(
+        name="cocoa_tab_rename_test",
+        outputs=["$(B)/tst/cocoa-tab-rename.stamp"],
+        deps=[cocoa_tab_rename],
+        cmd=[
+            [cocoa_tab_rename.output],
+            touch_stamp("$(B)/tst/cocoa-tab-rename.stamp"),
+        ],
+        descr="CO",
+        color="cyan",
+    ))
 if linux:
     add_test(wayland_frame_stall, wayland_title_fallback, instrumented=False)
 

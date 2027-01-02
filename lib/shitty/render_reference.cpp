@@ -10,6 +10,7 @@
 #include "composer.h"
 #include "font_pack.h"
 #include "span_shaper.h"
+#include "pane_dividers.h"
 #include "render_synthesis.h"
 
 #include <lib/vterm/hex.h>
@@ -103,7 +104,8 @@ namespace {
         ReferenceRendererImpl(Composer& composer, const plt::RenderContext& context);
 
         bool update(const TerminalUpdate& update) override;
-        bool updateOnce(const TerminalUpdate& update);
+        bool updatePanes(const PaneFrame* frames, size_t count) override;
+        bool updatePanesOnce(const PaneFrame* frames, size_t count);
         bool repaint() override;
         void attach(TestApi& testApi) override;
         ReferenceImage image() const override;
@@ -127,29 +129,70 @@ namespace {
 
         static int minimum(int left, int right);
         static int maximum(int left, int right);
-        static bool selected(const TerminalUpdate& update, const TerminalCell& cell, int column, int row);
         static u8 mix(u8 foreground, u8 background, u8 coverage);
         static Color blend(Color foreground, Color background, u8 coverage);
         static bool sameColor(Color left, Color right);
         bool targetReady() const;
         void clearTarget(Color background);
         void putPixel(int x, int y, Color color);
+
+        struct PaneState {
+            Vector<ReferenceCell> cells;
+            Vector<CellStrip> strips;
+            Buffer stripStore;
+            const TerminalColors* colors = nullptr;
+            TerminalCursor cursor;
+            Rect selection;
+            Rect snappedSelection;
+            Color selectionForeground;
+            Color selectionBackground;
+            u32 viewOffset = 0;
+            u32 historyRows = 0;
+            u32 hoveredHyperlink = 0;
+            u32 hoveredLinkBegin = 0;
+            u32 hoveredLinkEnd = 0;
+            u16 columns = 0;
+            u16 rows = 0;
+            u16 cellX = 0;
+            u16 cellY = 0;
+            // The pane that owns this slot's retained cells. Zero while
+            // unknown (a frame that carried no identity): retention then
+            // follows the rectangle alone, as before.
+            u64 paneId = 0;
+            u8 selectionColorMask = 0;
+            bool screenReverse = false;
+            bool blinkVisible = true;
+            bool cursorBlink = false;
+            bool havePresentation = false;
+        };
+
         ReferenceCell materialize(const TerminalCell& cell, u8 lineAttribute, const TerminalColors& colors) const;
-        void captureStrips(const TerminalUpdate& update);
-        void captureSpan(SpanShaper& shaper, u16 row, const ScreenRowSpan& span);
-        void renderCell(const TerminalUpdate& update, const ReferenceCell& cell, u16 column, u16 row);
-        bool render(const TerminalUpdate& update, const Vector<ReferenceCell>& cells);
+        void captureStrips(const TerminalUpdate& update, PaneState& state);
+        void captureSpan(SpanShaper& shaper, PaneState& state, u16 row, const ScreenRowSpan& span);
+        void renderCell(const TerminalUpdate& update, const PaneState& state, const ReferenceCell& cell, u16 column, u16 row, int originX, int originY);
+        bool renderPane(const PaneFrame& frame, const PaneState& state);
+        bool renderAll(const PaneFrame* frames, size_t count);
         void captureModel();
-        void captureState(const TerminalUpdate& update);
+        void capturePaneState(PaneState& state, const TerminalUpdate& update) const;
+        void mirrorFocused(const PaneState& state, const TerminalUpdate* focusedUpdate);
 
         Composer& composer_;
         plt::HeadlessRenderTarget* target_;
         Buffer coverage_;
         Buffer color_;
-        Buffer stripStore_;
-        Vector<CellStrip> cellStrips_;
         Vector<ScreenRowSpan> spanScratch_;
         Vector<ReferenceCell> cells_;
+        // One retained state per visible pane slot, in frame order. The
+        // legacy single-terminal members below mirror the focused pane
+        // for the snapshot APIs the test harness reads.
+        Vector<PaneState*> panes_;
+        // Retired pane slots, kept for reuse: pane states hold heap
+        // buffers, and split/close cycles must not leak one per cycle
+        // into the app-lifetime pool.
+        Vector<PaneState*> sparePanes_;
+        Vector<PaneFrame> repaintFrames_;
+        size_t focusedIndex_ = 0;
+        bool structureValid_ = false;
         Vector<TerminalCell> modelCells_;
         Vector<u8> modelLineAttributes_;
 
@@ -209,22 +252,31 @@ int ReferenceRendererImpl::maximum(int left, int right) {
     return left > right ? left : right;
 }
 
-bool ReferenceRendererImpl::sameColor(Color left, Color right) {
-    return left.red == right.red && left.green == right.green && left.blue == right.blue;
+namespace {
+    // The same rule the GPU shaders use, so the reference renderer cannot
+    // drift from them. Both the rect and the cell are pane-local here, and
+    // so is the column bound, which keeps everything in one coordinate
+    // space - no origin translation that could truncate when the window
+    // border is not a whole cell. The GPU path needs the pane origin
+    // because it compares window cells; this one does not.
+    bool selectionCoversCell(const TerminalUpdate& update, int paneColumnCount, const TerminalCell& cell, int column, int row) {
+        if (update.snappedSelection.empty()) {
+            return false;
+        }
+        const Rect& selection = update.snappedSelection;
+        const u32 paneColumns = 0u | ((u32)(paneColumnCount) << 16);
+        const auto covers = [&](int x) {
+            return selectionCovers(paneColumns, selection.rectangular,
+                selection.tl.x, selection.tl.y,
+                selection.br.x, selection.br.y,
+                x, row);
+        };
+        return covers(column) || (cell.dwidth && covers(column + 1));
+    }
 }
 
-bool ReferenceRendererImpl::selected(const TerminalUpdate& update, const TerminalCell& cell, int column, int row) {
-    const Rect& selection = update.snappedSelection;
-    if (selection.empty()) {
-        return false;
-    }
-    const auto contains = [&](int x) {
-        if (selection.rectangular) {
-            return row >= selection.tl.y && row <= selection.br.y && x >= selection.tl.x && x < selection.br.x;
-        }
-        return (row > selection.tl.y && row < selection.br.y) || (row == selection.tl.y && x >= selection.tl.x && (row < selection.br.y || x < selection.br.x)) || (row == selection.br.y && x < selection.br.x && (row > selection.tl.y || x > selection.tl.x));
-    };
-    return contains(column) || (cell.dwidth && contains(column + 1));
+bool ReferenceRendererImpl::sameColor(Color left, Color right) {
+    return left.red == right.red && left.green == right.green && left.blue == right.blue;
 }
 
 u8 ReferenceRendererImpl::mix(u8 foreground, u8 background, u8 coverage) {
@@ -270,15 +322,15 @@ void ReferenceRendererImpl::putPixel(int x, int y, Color color) {
     pixel[2] = color.blue;
 }
 
-void ReferenceRendererImpl::captureSpan(SpanShaper& shaper, u16 row, const ScreenRowSpan& span) {
-    if (span.end <= span.begin || span.end > composer_.geometry.columns) {
+void ReferenceRendererImpl::captureSpan(SpanShaper& shaper, PaneState& state, u16 row, const ScreenRowSpan& span) {
+    if (span.end <= span.begin || span.end > state.columns) {
         return;
     }
     if (span.missing) {
         // A synthesized run: renderCell draws its coverage from the
         // codepoint, matching the GPU shader.
         for (u16 column = span.begin; column < span.end; ++column) {
-            cellStrips_.mut((size_t)(row)*composer_.geometry.columns + column) = {0, 0, stripSynthesized};
+            state.strips.mut((size_t)(row)*state.columns + column) = {0, 0, stripSynthesized};
         }
         return;
     }
@@ -298,10 +350,10 @@ void ReferenceRendererImpl::captureSpan(SpanShaper& shaper, u16 row, const Scree
         }
         source = shaper.spanMask() + span.offset;
     }
-    const size_t base = stripStore_.used();
-    stripStore_.append(source, pixels * pixel);
+    const size_t base = state.stripStore.used();
+    state.stripStore.append(source, pixels * pixel);
     for (u16 column = span.begin; column < span.end; ++column) {
-        cellStrips_.mut((size_t)(row)*composer_.geometry.columns + column) = {
+        state.strips.mut((size_t)(row)*state.columns + column) = {
             (u32)(base + (size_t)(column - span.begin) * width * pixel),
             (u32)(span.end - span.begin) * width,
             span.color ? stripColor : stripMask,
@@ -309,55 +361,55 @@ void ReferenceRendererImpl::captureSpan(SpanShaper& shaper, u16 row, const Scree
     }
 }
 
-void ReferenceRendererImpl::captureStrips(const TerminalUpdate& update) {
-    const size_t count = (size_t)(composer_.geometry.columns) * composer_.geometry.rows;
-    cellStrips_.clear();
-    cellStrips_.zero(count);
-    stripStore_.reset();
+void ReferenceRendererImpl::captureStrips(const TerminalUpdate& update, PaneState& state) {
+    const size_t count = (size_t)(state.columns) * state.rows;
+    state.strips.clear();
+    state.strips.zero(count);
+    state.stripStore.reset();
     if (update.shapes == nullptr || composer_.shaper == nullptr) {
         return;
     }
     Screen& shapes = *update.shapes;
     SpanShaper& shaper = *composer_.shaper;
-    resizeVector(spanScratch_, composer_.geometry.columns);
+    resizeVector(spanScratch_, state.columns);
     // Shaping a row can reset the arenas and move every strip shaped so
     // far; the byte copies stay valid, the held offsets do not, so redo
     // the pass until it completes within one arena generation.
     u32 generation;
     do {
         generation = shaper.spanGeneration();
-        memset(cellStrips_.mutData(), 0, cellStrips_.length() * sizeof(CellStrip));
-        stripStore_.reset();
+        memset(state.strips.mutData(), 0, state.strips.length() * sizeof(CellStrip));
+        state.stripStore.reset();
         if (update.shapeFromCells) {
             // Retained cells re-rendered through a foreign fontpack (the
             // RENDER_IMAGE probe): every row shapes its own cells, the
             // screen rows do not participate.
             for (size_t index = 0; index < update.rowCount; ++index) {
                 const TerminalRow& row = update.rows[index];
-                const size_t spans = shaper.shapeCells(row.cells, composer_.geometry.columns, 0, spanScratch_.mutData());
+                const size_t spans = shaper.shapeCells(row.cells, state.columns, 0, spanScratch_.mutData());
                 for (size_t entry = 0; entry < spans; ++entry) {
-                    captureSpan(shaper, row.row, spanScratch_[entry]);
+                    captureSpan(shaper, state, row.row, spanScratch_[entry]);
                 }
             }
             continue;
         }
-        for (u16 row = 0; row < composer_.geometry.rows; ++row) {
+        for (u16 row = 0; row < state.rows; ++row) {
             const ScreenRowRef rowRef = shapes.viewRow(row);
-            const size_t spans = shaper.rowSpans(rowRef.cells, composer_.geometry.columns, rowRef.id, spanScratch_.mutData());
+            const size_t spans = shaper.rowSpans(rowRef.cells, state.columns, rowRef.id, spanScratch_.mutData());
             for (size_t index = 0; index < spans; ++index) {
-                captureSpan(shaper, row, spanScratch_[index]);
+                captureSpan(shaper, state, row, spanScratch_[index]);
             }
         }
         if (update.overlayCount != 0) {
             // The preedit preview covers the underlying strips wholesale:
             // its blank cells hide the text below them.
-            const size_t base = (size_t)(update.overlayRow) * composer_.geometry.columns + update.overlayColumn;
+            const size_t base = (size_t)(update.overlayRow) * state.columns + update.overlayColumn;
             for (u16 index = 0; index < update.overlayCount; ++index) {
-                cellStrips_.mut(base + index) = {};
+                state.strips.mut(base + index) = {};
             }
             const size_t spans = shaper.shapeCells(update.overlayCells, update.overlayCount, update.overlayColumn, spanScratch_.mutData());
             for (size_t index = 0; index < spans; ++index) {
-                captureSpan(shaper, update.overlayRow, spanScratch_[index]);
+                captureSpan(shaper, state, update.overlayRow, spanScratch_[index]);
             }
         }
     } while (generation != shaper.spanGeneration());
@@ -383,7 +435,7 @@ ReferenceCell ReferenceRendererImpl::materialize(const TerminalCell& cell, u8 li
     return result;
 }
 
-void ReferenceRendererImpl::renderCell(const TerminalUpdate& update, const ReferenceCell& cell, u16 column, u16 row) {
+void ReferenceRendererImpl::renderCell(const TerminalUpdate& update, const PaneState& state, const ReferenceCell& cell, u16 column, u16 row, int originX, int originY) {
     const TerminalCell& source = cell.source;
     const bool doubleLine = cell.lineAttribute != 0;
     const int cellWidth = composer_.geometry.cellPixelWidth;
@@ -391,7 +443,7 @@ void ReferenceRendererImpl::renderCell(const TerminalUpdate& update, const Refer
     coverage_.zero((size_t)(cellWidth)*cellHeight);
     color_.zero((size_t)(cellWidth)*cellHeight * 4);
     hasColor_ = false;
-    const CellStrip strip = cellStrips_[(size_t)(row)*composer_.geometry.columns + column];
+    const CellStrip strip = state.strips[(size_t)(row)*state.columns + column];
     if (strip.kind == stripSynthesized) {
         for (int y = 0; y < cellHeight; ++y) {
             for (int x = 0; x < cellWidth; ++x) {
@@ -400,7 +452,7 @@ void ReferenceRendererImpl::renderCell(const TerminalUpdate& update, const Refer
             }
         }
     } else if (strip.kind != stripNone) {
-        const auto* store = (const u8*)(stripStore_.data());
+        const auto* store = (const u8*)(state.stripStore.data());
         for (int y = 0; y < cellHeight; ++y) {
             // Double-size lines pixel-double the strip slice; the arenas
             // keep single-density strips only.
@@ -423,7 +475,7 @@ void ReferenceRendererImpl::renderCell(const TerminalUpdate& update, const Refer
     if ((source.inverse != 0) != update.screenReverse) {
         xchg(foreground, background);
     }
-    const bool selectedCell = selected(update, source, column, row);
+    const bool selectedCell = selectionCoversCell(update, state.columns, source, column, row);
     if (selectedCell) {
         if (update.selectionColorMask == 0) {
             xchg(foreground, background);
@@ -455,8 +507,8 @@ void ReferenceRendererImpl::renderCell(const TerminalUpdate& update, const Refer
         background = cursor;
     }
 
-    const int outputX = composer_.layout.originX + column * composer_.geometry.cellPixelWidth;
-    const int outputY = composer_.layout.originY + row * composer_.geometry.cellPixelHeight;
+    const int outputX = originX + (int)(column)*composer_.geometry.cellPixelWidth;
+    const int outputY = originY + (int)(row)*composer_.geometry.cellPixelHeight;
     const auto* coverage = (const u8*)(coverage_.data());
     const auto* color = (const u8*)(color_.data());
     const bool hidden = source.conceal || (source.blink && !update.blinkVisible);
@@ -481,7 +533,7 @@ void ReferenceRendererImpl::renderCell(const TerminalUpdate& update, const Refer
         }
     }
 
-    const u32 cellIndex = (u32)(row)*composer_.geometry.columns + column;
+    const u32 cellIndex = (u32)(row)*state.columns + column;
     const bool explicitLink = cell.hyperlink != 0 && cell.hyperlink == update.hoveredHyperlink;
     const bool plainLink = cellIndex >= update.hoveredLinkBegin && cellIndex < update.hoveredLinkEnd;
     const bool hyperlinkUnderline = !source.underlined() && (explicitLink || plainLink);
@@ -541,18 +593,85 @@ void ReferenceRendererImpl::renderCell(const TerminalUpdate& update, const Refer
     }
 }
 
-bool ReferenceRendererImpl::render(const TerminalUpdate& update, const Vector<ReferenceCell>& cells) {
+bool ReferenceRendererImpl::renderPane(const PaneFrame& frame, const PaneState& state) {
+    // The pane paints through its own captured presentation; only the
+    // focused pane shows a cursor, like every other backend here.
+    TerminalUpdate update;
+    update.colors = state.colors;
+    update.cursor = state.cursor;
+    if (!frame.focused) {
+        update.cursor.style = TerminalCursor::Style::hidden;
+    }
+    update.selection = state.selection;
+    update.snappedSelection = state.snappedSelection;
+    update.selectionForeground = state.selectionForeground;
+    update.selectionBackground = state.selectionBackground;
+    update.selectionColorMask = state.selectionColorMask;
+    update.hoveredHyperlink = state.hoveredHyperlink;
+    update.hoveredLinkBegin = state.hoveredLinkBegin;
+    update.hoveredLinkEnd = state.hoveredLinkEnd;
+    update.screenReverse = state.screenReverse;
+    update.blinkVisible = state.blinkVisible;
+    update.cursorBlink = state.cursorBlink;
+    const int originX = (int)(composer_.layout.originX) + (int)(frame.cellX) * (int)(composer_.geometry.cellPixelWidth);
+    const int originY = (int)(composer_.layout.originY) + (int)(frame.cellY) * (int)(composer_.geometry.cellPixelHeight);
+    for (u16 row = 0; row < state.rows; ++row) {
+        for (u16 column = 0; column < state.columns; ++column) {
+            const ReferenceCell& cell = state.cells[(size_t)(row)*state.columns + column];
+            renderCell(update, state, cell, column, row, originX, originY);
+        }
+    }
+    return true;
+}
+
+bool ReferenceRendererImpl::renderAll(const PaneFrame* frames, size_t count) {
     if (!targetReady()) {
         return false;
     }
     // The padding follows the live default background (OSC 11), matching
-    // xterm, kitty, foot, and the rest.
-    clearTarget(update.colors != nullptr ? update.colors->defaultBackground : composer_.opts->vt.bg);
-    for (u16 row = 0; row < composer_.geometry.rows; ++row) {
-        for (u16 column = 0; column < composer_.geometry.columns; ++column) {
-            const ReferenceCell& cell = cells[(size_t)(row)*composer_.geometry.columns + column];
-            renderCell(update, cell, column, row);
+    // xterm, kitty, foot, and the rest. Panes paint every cell of their
+    // rectangle over it; the one-cell separators keep the padding colour.
+    const PaneState& focused = *panes_[focusedIndex_];
+    clearTarget(focused.colors != nullptr ? focused.colors->defaultBackground : composer_.opts->vt.bg);
+    // The one-cell separators between panes draw as divider lines: the
+    // theme's palette colour 8 blended toward the background, brighter
+    // beside the focused pane.
+    if (count > 1 && focused.colors != nullptr) {
+        const Color dividerBase = focused.colors->palette[8] == focused.colors->defaultBackground ? focused.colors->defaultForeground : focused.colors->palette[8];
+        const Color divider = blend(dividerBase, focused.colors->defaultBackground, 180);
+        const Color dividerActive = blend(focused.colors->defaultForeground, focused.colors->defaultBackground, 170);
+        const PaneFrame& focusedFrame = frames[focusedIndex_];
+        const auto anyCoveredAt = [&](int column, int row) {
+            return column >= 0 && row >= 0 && column < (int)(composer_.geometry.columns) && row < (int)(composer_.geometry.rows) && paneCoversAny(frames, count, column, row);
+        };
+        const int cellWidth = (int)(composer_.geometry.cellPixelWidth);
+        const int cellHeight = (int)(composer_.geometry.cellPixelHeight);
+        for (u32 row = 0; row < composer_.geometry.rows; ++row) {
+            for (u32 column = 0; column < composer_.geometry.columns; ++column) {
+                if (anyCoveredAt((int)(column), (int)(row))) {
+                    continue;
+                }
+                const bool vertical = paneSeparatorColumn(frames, count, (int)(column));
+                const bool horizontal = paneSeparatorRow(frames, count, (int)(row));
+                if (!vertical && !horizontal) {
+                    continue;
+                }
+                const Color color = paneBesideFocused(focusedFrame, (int)(column), (int)(row)) ? dividerActive : divider;
+                const int originX = (int)(composer_.layout.originX) + (int)(column)*cellWidth;
+                const int originY = (int)(composer_.layout.originY) + (int)(row)*cellHeight;
+                // Match the GPU separator's fractional stroke coverage.
+                const u32 glyph = vertical && horizontal ? 0x253c : vertical ? 0x2502 : 0x2500;
+                for (int y = 0; y < cellHeight; ++y) {
+                    for (int x = 0; x < cellWidth; ++x) {
+                        const float coverage = synthesizedCoverage(glyph, x, y, cellWidth, cellHeight, composer_.boxDrawingStroke());
+                        putPixel(originX + x, originY + y, blend(color, focused.colors->defaultBackground, (u8)(coverage * 255.0f + 0.5f)));
+                    }
+                }
+            }
         }
+    }
+    for (size_t index = 0; index < count; ++index) {
+        renderPane(frames[index], *panes_[index]);
     }
     return true;
 }
@@ -580,24 +699,47 @@ void ReferenceRendererImpl::captureModel() {
     }
 }
 
-void ReferenceRendererImpl::captureState(const TerminalUpdate& update) {
-    cursor_ = update.cursor;
-    selection_ = update.selection;
-    snappedSelection_ = update.snappedSelection;
-    viewOffset_ = update.viewOffset;
-    historyRows_ = update.historyRows;
-    screenReverse_ = update.screenReverse;
-    blinkVisible_ = update.blinkVisible;
-    cursorBlink_ = update.cursorBlink;
-    selectionForeground_ = update.selectionForeground;
-    selectionBackground_ = update.selectionBackground;
-    selectionColorMask_ = update.selectionColorMask;
-    hoveredHyperlink_ = update.hoveredHyperlink;
-    hoveredLinkBegin_ = update.hoveredLinkBegin;
-    hoveredLinkEnd_ = update.hoveredLinkEnd;
+void ReferenceRendererImpl::capturePaneState(PaneState& state, const TerminalUpdate& update) const {
+    state.cursor = update.cursor;
+    state.selection = update.selection;
+    state.snappedSelection = update.snappedSelection;
+    state.viewOffset = update.viewOffset;
+    state.historyRows = update.historyRows;
+    state.screenReverse = update.screenReverse;
+    state.blinkVisible = update.blinkVisible;
+    state.cursorBlink = update.cursorBlink;
+    state.selectionForeground = update.selectionForeground;
+    state.selectionBackground = update.selectionBackground;
+    state.selectionColorMask = update.selectionColorMask;
+    state.hoveredHyperlink = update.hoveredHyperlink;
+    state.hoveredLinkBegin = update.hoveredLinkBegin;
+    state.hoveredLinkEnd = update.hoveredLinkEnd;
+    state.colors = update.colors;
+}
+
+void ReferenceRendererImpl::mirrorFocused(const PaneState& state, const TerminalUpdate* focusedUpdate) {
+    columns_ = state.columns;
+    rows_ = state.rows;
+    Vector<ReferenceCell> cells(state.cells);
+    cells_.xchg(cells);
+    colors_ = state.colors;
+    cursor_ = state.cursor;
+    selection_ = state.selection;
+    snappedSelection_ = state.snappedSelection;
+    viewOffset_ = state.viewOffset;
+    historyRows_ = state.historyRows;
+    screenReverse_ = state.screenReverse;
+    blinkVisible_ = state.blinkVisible;
+    cursorBlink_ = state.cursorBlink;
+    selectionForeground_ = state.selectionForeground;
+    selectionBackground_ = state.selectionBackground;
+    selectionColorMask_ = state.selectionColorMask;
+    hoveredHyperlink_ = state.hoveredHyperlink;
+    hoveredLinkBegin_ = state.hoveredLinkBegin;
+    hoveredLinkEnd_ = state.hoveredLinkEnd;
     graphemeCells_ = 0;
     graphemeCodepoints_ = 0;
-    for (const ReferenceCell& cell : cells_) {
+    for (const ReferenceCell& cell : state.cells) {
         if (cell.grapheme == 0) {
             continue;
         }
@@ -607,12 +749,33 @@ void ReferenceRendererImpl::captureState(const TerminalUpdate& update) {
             graphemeCodepoints_ += grapheme.size();
         }
     }
+    if (focusedUpdate != nullptr) {
+        lastUpdateCells_ = focusedUpdate->rowCount * columns_;
+        lastUpdateSpans_ = focusedUpdate->rowCount;
+        lastUpdateRows_.clear();
+        for (size_t index = 0; index < focusedUpdate->rowCount; ++index) {
+            lastUpdateRows_.pushBack(focusedUpdate->rows[index].row);
+        }
+    }
+    havePresentation_ = state.havePresentation;
 }
 
 bool ReferenceRendererImpl::update(const TerminalUpdate& update) {
+    const PaneFrame frame{
+        .update = &update,
+        .columns = composer_.geometry.columns,
+        .rows = composer_.geometry.rows,
+        .cellX = 0,
+        .cellY = 0,
+        .focused = true,
+    };
+    return updatePanes(&frame, 1);
+}
+
+bool ReferenceRendererImpl::updatePanes(const PaneFrame* frames, size_t count) {
     for (;;) {
         try {
-            return updateOnce(update);
+            return updatePanesOnce(frames, count);
         } catch (const FontFaceMiss& miss) {
             // Lost-surface style: adopt a face for the missed cluster (or
             // record that nothing serves it) and re-run the frame.
@@ -621,80 +784,182 @@ bool ReferenceRendererImpl::update(const TerminalUpdate& update) {
     }
 }
 
-bool ReferenceRendererImpl::updateOnce(const TerminalUpdate& update) {
-    if (!targetReady() || update.colors == nullptr) {
+bool ReferenceRendererImpl::updatePanesOnce(const PaneFrame* frames, size_t count) {
+    if (!targetReady() || count == 0) {
         return false;
     }
-    const size_t count = (size_t)(composer_.geometry.columns) * composer_.geometry.rows;
-    const bool shapeChanged = columns_ != composer_.geometry.columns || rows_ != composer_.geometry.rows;
-    if (shapeChanged) {
-        // A reshaped grid needs every row before the retained cells mean
-        // anything.
-        if (update.rowCount != composer_.geometry.rows) {
+    size_t focusedIndex = 0;
+    for (size_t index = 0; index < count; ++index) {
+        if (frames[index].focused) {
+            focusedIndex = index;
+            break;
+        }
+        if (frames[index].update != nullptr && frames[index].update->colors == nullptr) {
             return false;
         }
-        for (size_t index = 0; index < update.rowCount; ++index) {
-            if (update.rows[index].cells == nullptr || update.rows[index].row != index) {
+    }
+    // Validate every pane before touching any retained state: a pane
+    // whose rectangle moved or resized needs every row before its
+    // retained cells mean anything; a pane that kept its rectangle
+    // redraws from retention. Demanding full rows from every pane after
+    // any structural change would reject forever: closing one pane
+    // leaves the others' rectangles (and terminals) untouched, so they
+    // never re-emit.
+    for (size_t index = 0; index < count; ++index) {
+        const PaneFrame& frame = frames[index];
+        const PaneState* const state = index < panes_.length() ? panes_[index] : nullptr;
+        const bool shapeChanged = state == nullptr || !state->havePresentation || state->columns != frame.columns || state->rows != frame.rows || state->cellX != frame.cellX || state->cellY != frame.cellY;
+        if (frame.update == nullptr) {
+            if (shapeChanged || !panes_[index]->havePresentation) {
+                return false;
+            }
+            continue;
+        }
+        const TerminalUpdate& update = *frame.update;
+        if (update.colors == nullptr || frame.columns == 0 || frame.rows == 0) {
+            return false;
+        }
+        if (shapeChanged && (update.rowCount != frame.rows || update.rows == nullptr)) {
+            return false;
+        }
+        if (shapeChanged && update.rows != nullptr) {
+            for (size_t rowAt = 0; rowAt < update.rowCount; ++rowAt) {
+                if (update.rows[rowAt].cells == nullptr || update.rows[rowAt].row != rowAt) {
+                    return false;
+                }
+            }
+        }
+        for (size_t rowAt = 0; rowAt < update.rowCount; ++rowAt) {
+            if (update.rows[rowAt].cells == nullptr || update.rows[rowAt].row >= frame.rows) {
                 return false;
             }
         }
-    }
-    for (size_t index = 0; index < update.rowCount; ++index) {
-        const TerminalRow& row = update.rows[index];
-        if (row.cells == nullptr || row.row >= composer_.geometry.rows) {
+        if (update.overlayCount != 0 && (update.overlayCells == nullptr || update.overlayRow >= frame.rows || (size_t)(update.overlayColumn) + update.overlayCount > frame.columns)) {
             return false;
         }
     }
-    if (update.overlayCount != 0 && (update.overlayCells == nullptr || update.overlayRow >= composer_.geometry.rows || (size_t)(update.overlayColumn) + update.overlayCount > composer_.geometry.columns)) {
-        return false;
+    while (panes_.length() > count) {
+        sparePanes_.pushBack(panes_.popBack());
     }
-
-    Vector<ReferenceCell> next(cells_);
-    if (shapeChanged) {
-        next.clear();
-        next.zero(count);
-    }
-    for (size_t index = 0; index < update.rowCount; ++index) {
-        const TerminalRow& row = update.rows[index];
-        for (u16 column = 0; column < composer_.geometry.columns; ++column) {
-            next.mut((size_t)(row.row) * composer_.geometry.columns + column) = materialize(row.cells[column], row.lineAttribute, *update.colors);
+    while (panes_.length() < count) {
+        if (sparePanes_.length() != 0) {
+            PaneState* const recycled = sparePanes_.popBack();
+            // A recycled slot must not present its previous occupant's
+            // cells as its own: blank it so the validation above (run
+            // before this resize) already demanded full rows - reset
+            // here for the materialize pass below.
+            recycled->columns = 0;
+            recycled->rows = 0;
+            recycled->paneId = 0;
+            recycled->havePresentation = false;
+            panes_.pushBack(recycled);
+        } else {
+            panes_.pushBack(composer_.pool->make<PaneState>());
         }
     }
-    if (update.overlayCount != 0) {
-        // The preview covers the row content beneath it.
-        const size_t base = (size_t)(update.overlayRow) * composer_.geometry.columns + update.overlayColumn;
-        for (u16 index = 0; index < update.overlayCount; ++index) {
-            next.mut(base + index) = materialize(update.overlayCells[index], 0, *update.colors);
+    structureValid_ = true;
+    for (size_t index = 0; index < count; ++index) {
+        const PaneFrame& frame = frames[index];
+        PaneState& state = *panes_[index];
+        state.cellX = frame.cellX;
+        state.cellY = frame.cellY;
+        // A different pane now owns this slot (tab switch, pane close
+        // shifting a survivor onto the closed pane's rectangle): the
+        // retained cells are the previous occupant's text, and a
+        // partial update must not amend them into a blend of two
+        // terminals. Blank the slot and let this frame's rows redraw
+        // what they cover; the session re-exposes the new occupant in
+        // full on the structural changes that move it here.
+        const bool identityChanged = state.paneId != 0 && frame.paneId != 0 && state.paneId != frame.paneId;
+        if (frame.update == nullptr) {
+            if (identityChanged) {
+                const size_t cellTotal = (size_t)(frame.columns) * frame.rows;
+                state.cells.clear();
+                state.cells.zero(cellTotal);
+                state.strips.clear();
+                state.strips.zero(cellTotal);
+                state.stripStore.reset();
+                state.columns = frame.columns;
+                state.rows = frame.rows;
+                state.paneId = frame.paneId;
+                // The presentation scalars described the previous
+                // occupant too, and its arena may be reaped once this
+                // frame lands: drop the colors it pointed at and hide
+                // its cursor until the new pane's own update arrives.
+                state.colors = nullptr;
+                state.cursor.style = TerminalCursor::Style::hidden;
+            }
+            continue;
         }
+        const TerminalUpdate& update = *frame.update;
+        const size_t cellTotal = (size_t)(frame.columns) * frame.rows;
+        const bool shapeChanged = identityChanged || state.columns != frame.columns || state.rows != frame.rows;
+        Vector<ReferenceCell> next(state.cells);
+        if (shapeChanged) {
+            next.clear();
+            next.zero(cellTotal);
+        }
+        for (size_t rowAt = 0; rowAt < update.rowCount; ++rowAt) {
+            const TerminalRow& row = update.rows[rowAt];
+            for (u16 column = 0; column < frame.columns; ++column) {
+                next.mut((size_t)(row.row) * frame.columns + column) = materialize(row.cells[column], row.lineAttribute, *update.colors);
+            }
+        }
+        if (update.overlayCount != 0) {
+            // The preview covers the row content beneath it.
+            const size_t base = (size_t)(update.overlayRow) * frame.columns + update.overlayColumn;
+            for (u16 index2 = 0; index2 < update.overlayCount; ++index2) {
+                next.mut(base + index2) = materialize(update.overlayCells[index2], 0, *update.colors);
+            }
+        }
+        state.cells.xchg(next);
+        state.columns = frame.columns;
+        state.rows = frame.rows;
+        if (frame.paneId != 0) {
+            state.paneId = frame.paneId;
+        }
+        captureStrips(update, state);
+        capturePaneState(state, update);
+        state.havePresentation = true;
     }
-    captureStrips(update);
-    if (!render(update, next)) {
+    focusedIndex_ = focusedIndex;
+    if (!renderAll(frames, count)) {
         return false;
     }
-
-    columns_ = composer_.geometry.columns;
-    rows_ = composer_.geometry.rows;
-    cells_.xchg(next);
-    colors_ = update.colors;
-    lastUpdateCells_ = update.rowCount * columns_;
-    lastUpdateSpans_ = update.rowCount;
-    lastUpdateRows_.clear();
-    for (size_t index = 0; index < update.rowCount; ++index) {
-        lastUpdateRows_.pushBack(update.rows[index].row);
+    const PaneState& focused = *panes_[focusedIndex];
+    mirrorFocused(focused, frames[focusedIndex].update);
+    if (frames[focusedIndex].update != nullptr) {
+        captureModel();
     }
-    captureModel();
-    captureState(update);
-    havePresentation_ = true;
-    ++refreshCount_;
+    // Count published terminal updates, not redraws of retained cells.
+    // A background pane can be the only one with new content.
+    for (size_t index = 0; index < count; ++index) {
+        if (frames[index].update) {
+            ++refreshCount_;
+            break;
+        }
+    }
     return true;
 }
 
 bool ReferenceRendererImpl::repaint() {
-    if (!havePresentation_ || !targetReady()) {
+    if (panes_.empty() || !structureValid_) {
         return false;
     }
-    TerminalUpdate update = renderUpdate();
-    return render(update, cells_);
+    repaintFrames_.clear();
+    for (size_t index = 0; index < panes_.length(); ++index) {
+        const PaneState& state = *panes_[index];
+        repaintFrames_.pushBack({
+            .update = nullptr,
+            .paneId = state.paneId,
+            .columns = state.columns,
+            .rows = state.rows,
+            .cellX = state.cellX,
+            .cellY = state.cellY,
+            .focused = index == focusedIndex_,
+        });
+    }
+    return updatePanes(repaintFrames_.data(), repaintFrames_.length());
 }
 
 void ReferenceRendererImpl::attach(TestApi& testApi) {

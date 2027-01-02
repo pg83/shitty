@@ -4,14 +4,13 @@
  * See the file LICENSE.MIT for the full license.
  */
 
+#include "brand.h"
 #include "options.h"
 
-#include "brand.h"
-
 #include <std/sys/fd.h>
+#include <std/tst/ut.h>
 #include <std/lib/buffer.h>
 #include <std/mem/obj_pool.h>
-#include <std/tst/ut.h>
 
 #include <cstring>
 #include <stdlib.h>
@@ -52,6 +51,72 @@ STD_TEST_SUITE(Options) {
         STD_INSIST(!Options::create(*pool, *Brand::generic(), defaults, 1)->cursorKeepSelectionFg);
         STD_INSIST(Options::create(*pool, *Brand::generic(), on, 2)->cursorKeepSelectionFg);
         STD_INSIST(!Options::create(*pool, *Brand::generic(), off, 3)->cursorKeepSelectionFg);
+    }
+
+    STD_TEST(TabPositionFlag) {
+        auto pool = ObjPool::fromMemory();
+        char program[] = "st";
+        char flag[] = "-tabPosition";
+        char top[] = "top";
+        char bottom[] = "bottom";
+        char left[] = "left";
+        char right[] = "right";
+        char* defaults[] = {program, nullptr};
+        char* atTop[] = {program, flag, top, nullptr};
+        char* atBottom[] = {program, flag, bottom, nullptr};
+        char* atLeft[] = {program, flag, left, nullptr};
+        char* atRight[] = {program, flag, right, nullptr};
+        STD_INSIST(Options::create(*pool, *Brand::generic(), defaults, 1)->tabPosition == TabPosition::Top);
+        STD_INSIST(Options::create(*pool, *Brand::generic(), atTop, 3)->tabPosition == TabPosition::Top);
+        STD_INSIST(Options::create(*pool, *Brand::generic(), atBottom, 3)->tabPosition == TabPosition::Bottom);
+        STD_INSIST(Options::create(*pool, *Brand::generic(), atLeft, 3)->tabPosition == TabPosition::Left);
+        STD_INSIST(Options::create(*pool, *Brand::generic(), atRight, 3)->tabPosition == TabPosition::Right);
+    }
+
+    STD_TEST(TabPositionConfigKey) {
+        auto pool = ObjPool::fromMemory();
+        Buffer config = writeTempConfig(StringView(u8"tabPosition = \"left\"\n"));
+        char program[] = "st";
+        char configOption[] = "-config";
+        char* argv[] = {program, configOption, config.cStr(), nullptr};
+        STD_INSIST(Options::create(*pool, *Brand::generic(), argv, 3)->tabPosition == TabPosition::Left);
+
+        // The command line overrides the config file.
+        char flag[] = "-tabPosition";
+        char right[] = "right";
+        char* overridden[] = {program, configOption, config.cStr(), flag, right, nullptr};
+        STD_INSIST(Options::create(*pool, *Brand::generic(), overridden, 5)->tabPosition == TabPosition::Right);
+    }
+
+    STD_TEST(ConfigPathResolvesUnderHomeOrXdg) {
+        auto pool = ObjPool::fromMemory();
+        char program[] = "st";
+        char* arguments[] = {program, nullptr};
+        const char* const savedHome = getenv("HOME");
+        const char* const savedXdg = getenv("XDG_CONFIG_HOME");
+        Buffer homeCopy;
+        Buffer xdgCopy;
+        if (savedHome != nullptr) {
+            homeCopy.append(savedHome, strlen(savedHome));
+        }
+        if (savedXdg != nullptr) {
+            xdgCopy.append(savedXdg, strlen(savedXdg));
+        }
+        setenv("HOME", "/tmp/shitty-ut-home", 1);
+        unsetenv("XDG_CONFIG_HOME");
+        STD_INSIST(Options::create(*pool, *Brand::generic(), arguments, 1)->configPath == StringView(u8"/tmp/shitty-ut-home/.config/terminal/terminal.toml"));
+        setenv("XDG_CONFIG_HOME", "/tmp/shitty-ut-xdg", 1);
+        STD_INSIST(Options::create(*pool, *Brand::generic(), arguments, 1)->configPath == StringView(u8"/tmp/shitty-ut-xdg/terminal/terminal.toml"));
+        if (savedHome != nullptr) {
+            setenv("HOME", homeCopy.cStr(), 1);
+        } else {
+            unsetenv("HOME");
+        }
+        if (savedXdg != nullptr) {
+            setenv("XDG_CONFIG_HOME", xdgCopy.cStr(), 1);
+        } else {
+            unsetenv("XDG_CONFIG_HOME");
+        }
     }
 
     STD_TEST(SymbolFontTablesParseFromConfig) {

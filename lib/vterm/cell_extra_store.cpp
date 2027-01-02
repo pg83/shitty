@@ -247,7 +247,8 @@ namespace {
 HyperlinkHandle::HyperlinkHandle(StringView identity_, StringView payload_, u32 displayId_) noexcept
     : identity(identity_)
     , payload(payload_)
-    , displayId(displayId_) {
+    , displayId(displayId_)
+{
 }
 
 BufferList::BufferList(ObjPool& pool)

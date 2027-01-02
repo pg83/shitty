@@ -45,12 +45,14 @@ MODES = [("legacy", 0), ("mok1", 0), ("mok2", 0)] + [
     ("kitty", flags) for flags in range(1, 32)
 ]
 
+# Exercise encoding on an unbound key. Cmd-D and Cmd-Shift-D split panes
+# on macOS before the terminal encoder sees the event.
 # name, physical key, layout codepoint, base codepoint
 LAYOUTS = (
-    ("us", "D", ord("d"), ord("d")),
-    ("ru", "D", ord("в"), ord("d")),
+    ("us", "F", ord("f"), ord("f")),
+    ("ru", "F", ord("а"), ord("f")),
     ("qwertz", "Y", ord("z"), ord("y")),
-    ("nobase", "D", ord("ъ"), 0),
+    ("nobase", "F", ord("ъ"), 0),
 )
 
 EVENTS = ("press", "repeat", "release")

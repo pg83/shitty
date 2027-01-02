@@ -462,9 +462,11 @@ class ProtocolTest(unittest.TestCase):
                 ["OSC 52 " + (b"c;" + payload).hex()],
             )
 
+    # These fixtures must exceed the 256 KiB hyperlink arena budget in
+    # one write so collection runs with the live roots under test.
     def test_unused_hyperlink_metadata_is_reclaimed(self):
         output = bytearray()
-        for number in range(600):
+        for number in range(4096):
             output.extend(
                 f"\x1b]8;id={number};https://example.test/{number}\x1b\\X\r".encode()
             )
@@ -479,7 +481,7 @@ class ProtocolTest(unittest.TestCase):
             b"\x1b[4;58;5;46mA\xcc\x81"
             b"\x1b]8;;\x1b\\\x1b[0m"
         )
-        for number in range(100):
+        for number in range(4096):
             output.extend(
                 f"\x1b[1;2H\x1b]8;id=dead-{number};"
                 f"https://example.test/dead/{number}\x1b\\X".encode()
@@ -505,7 +507,7 @@ class ProtocolTest(unittest.TestCase):
 
     def test_cell_extra_gc_keeps_active_hyperlink_root(self):
         output = bytearray()
-        for number in range(100):
+        for number in range(4096):
             output.extend(
                 f"\x1b[1;1H\x1b]8;id=dead-{number};"
                 f"https://example.test/dead/{number}\x1b\\X".encode()
@@ -525,7 +527,7 @@ class ProtocolTest(unittest.TestCase):
 
     def test_cell_extra_gc_rewrites_pending_grapheme_hyperlink(self):
         output = bytearray()
-        for number in range(100):
+        for number in range(4096):
             output.extend(
                 f"\x1b[1;1H\x1b]8;id=dead-{number};"
                 f"https://example.test/dead/{number}\x1b\\X".encode()
@@ -555,7 +557,7 @@ class ProtocolTest(unittest.TestCase):
             b"\x1b]8;id=alternate;https://example.test/alternate\x1b\\A"
             b"\x1b]8;;\x1b\\"
         )
-        for number in range(100):
+        for number in range(4096):
             output.extend(
                 f"\x1b[1;2H\x1b]8;id=dead-{number};"
                 f"https://example.test/dead/{number}\x1b\\X".encode()

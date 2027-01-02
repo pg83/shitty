@@ -95,6 +95,71 @@ class VulkanParityTest(unittest.TestCase):
             with self.subTest(scene=name):
                 self.compare(name, text)
 
+    def selection_parity(self, name, split, first, last):
+        """Select across rows inside one pane of a split and compare the
+        renderers pixel for pixel.
+
+        A linear selection covers whole rows between its endpoints, and
+        the shader compares window cells against a pane-local rect: with
+        no pane bound it painted those rows straight across the divider
+        into the sibling pane, which the reference renderer never does.
+        """
+        glyph_px = 4
+        glyph_py = 6
+        with Shitty(
+            columns=40,
+            rows=8,
+            glyph_px=glyph_px,
+            glyph_py=glyph_py,
+            extra_environment=VULKAN_ENVIRONMENT,
+        ) as terminal:
+            if not terminal.vulkan_shadow():
+                if REQUIRED:
+                    self.fail("vulkan shadow required but unavailable")
+                self.skipTest("no vulkan device for the headless surface")
+            for _ in range(8):
+                terminal.write(b"0123456789" * 3 + b"\r\n")
+            split(terminal)
+            # The harness pins a two-pixel border; cell (x, y) starts at
+            # (2 + x * glyph_px, 2 + y * glyph_py).
+            press_x, press_y = 2 + first[0] * glyph_px, 2 + first[1] * glyph_py
+            drag_x, drag_y = 2 + last[0] * glyph_px, 2 + last[1] * glyph_py
+            terminal.button(0, True, x=press_x, y=press_y, time=1.0)
+            terminal.pointer(drag_x, drag_y)
+            reference = terminal.reference_image()
+            vulkan = terminal.vulkan_image()
+            terminal.button(0, False, x=drag_x, y=drag_y, time=1.2)
+            terminal.select_clear()
+        self.assertEqual(reference[:2], vulkan[:2], f"{name}: image sizes differ")
+        worst = 0
+        offenders = 0
+        for index in range(len(reference[2])):
+            delta = abs(reference[2][index] - vulkan[2][index])
+            worst = max(worst, delta)
+            if delta > self.TOLERANCE:
+                offenders += 1
+        self.assertEqual(
+            offenders,
+            0,
+            f"{name} {first}->{last}: {offenders} channels differ by more "
+            f"than {self.TOLERANCE} (worst {worst})",
+        )
+
+    def test_split_selection_parity(self):
+        # Side by side, 40 columns: the left pane holds 0..18, the divider
+        # is 19, the right pane 20..39. Select across rows in each, so the
+        # run's open middle row is exercised against its pane bound.
+        cases = (
+            ("left pane", (2, 1), (6, 4)),
+            ("right pane", (22, 1), (28, 4)),
+            ("ends on the pane's last column", (12, 1), (18, 3)),
+        )
+        for name, first, last in cases:
+            with self.subTest(selection=name):
+                self.selection_parity(
+                    name, lambda terminal: terminal.split_vertical(), first, last
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

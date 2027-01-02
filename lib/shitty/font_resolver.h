@@ -37,6 +37,8 @@ struct FontResolver: stl::IntrusiveNode {
     // hint: a backend whose face choice depends on optical size may honor
     // it, the face itself is size-independent.
     virtual FontFace* resolve(const FontRequest& request) = 0;
+    virtual void clearCache() noexcept {
+    }
     // The face this resolver would serve the cluster with, queried when
     // no loaded face covers it; null lets the next resolver try. Faces
     // follow the resolve() ownership convention.

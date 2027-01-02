@@ -22,13 +22,14 @@
 #include "startup.h"
 #include "composer.h"
 #include "font_pack.h"
+#include "font_resolver.h"
 #include "test_mode.h"
 #include "test_input.h"
 #include "debug_trace.h"
 #include "drop_target.h"
 #include "input_remap.h"
 #include "span_shaper.h"
-#include "ui_csd_tabs.h"
+#include "window_ui.h"
 #include "configuration.h"
 #include "input_bindings.h"
 
@@ -146,6 +147,11 @@ namespace {
         // True until the first frame supplies real metrics; -geometry is
         // applied against them exactly once.
         bool initialGeometryPending = true;
+        // presentTerminal's per-frame scratch, kept across frames so
+        // the pump does not malloc at frame rate. Contents are rebuilt
+        // (cleared) on every call; capacity is the pane high-water mark.
+        Vector<PaneFrame> frameScratch;
+        Vector<Vterm*> terminalScratch;
 
         int takeTestFd(int& argc, char* argv[]);
         void createRenderer();
@@ -320,9 +326,13 @@ void ApplicationImpl::fontChanged() {
     const bool sized = !initialGeometryPending;
     const u16 columns = sized && composer.geometry.columns != 0 ? composer.geometry.columns : composer.opts->nCols;
     const u16 rows = sized && composer.geometry.rows != 0 ? composer.geometry.rows : composer.opts->nRows;
+    // The window size this grid needs: borders plus whatever edge the
+    // tab strip reserves, so a resize request never fights the strip.
     const u32 border = 2u * composer.layout.borderPixels;
-    composer.window->requestMinimumSize(border + composer.geometry.cellPixelWidth, border + composer.geometry.cellPixelHeight);
-    composer.window->requestResizeUnit(composer.geometry.cellPixelWidth, composer.geometry.cellPixelHeight, border, border);
+    const u32 chromeWidth = border + composer.layout.insetLeft + composer.layout.insetRight;
+    const u32 chromeHeight = border + composer.layout.insetTop + composer.layout.insetBottom;
+    composer.window->requestMinimumSize(chromeWidth + composer.geometry.cellPixelWidth, chromeHeight + composer.geometry.cellPixelHeight);
+    composer.window->requestResizeUnit(composer.geometry.cellPixelWidth, composer.geometry.cellPixelHeight, chromeWidth, chromeHeight);
     const plt::WindowInfo info = composer.window->info();
     if (info.fullscreen || info.maximized || info.tiled) {
         // The window is the screen's, the compositor's tile, or the
@@ -333,7 +343,7 @@ void ApplicationImpl::fontChanged() {
         composer.window->requestFrame();
         return;
     }
-    composer.window->requestResize(border + (u32)(columns)*composer.geometry.cellPixelWidth, border + (u32)(rows)*composer.geometry.cellPixelHeight);
+    composer.window->requestResize(chromeWidth + (u32)(columns)*composer.geometry.cellPixelWidth, chromeHeight + (u32)(rows)*composer.geometry.cellPixelHeight);
 }
 
 void ApplicationImpl::setFontSize(u16 size) {
@@ -462,26 +472,70 @@ void ApplicationImpl::setupSignals() {
 bool ApplicationImpl::presentTerminal() {
     // composer.sessions, not the member: under test the session set is
     // the harness's, published there before the first frame can land.
-    Vterm* const vterm = composer.sessions->activeTerminal();
     if (composer.renderer == nullptr) {
         return false;
     }
-    const TerminalUpdate* const output = vterm->output();
-    if (output == nullptr) {
-        const bool repainted = composer.renderer->repaint();
-        if (!repainted) {
-            composer.window->requestFrame();
-        }
-        return repainted;
+    const size_t paneCount = composer.sessions->visiblePaneCount();
+    if (paneCount == 0) {
+        return false;
     }
-    const bool presented = composer.renderer->update(*output);
+    // One frame presents every pane of the active tab. A pane with no
+    // damage contributes a null update and its retained cells redraw.
+    Vector<PaneFrame>& frames = frameScratch;
+    Vector<Vterm*>& terminals = terminalScratch;
+    frames.clear();
+    terminals.clear();
+    frames.grow(paneCount);
+    terminals.grow(paneCount);
+    for (size_t index = 0; index < paneCount; ++index) {
+        VisiblePane pane;
+        if (!composer.sessions->visiblePane(index, pane)) {
+            return false;
+        }
+        frames.pushBack({
+            .update = pane.terminal->output(),
+            .terminal = pane.terminal,
+            .paneId = pane.id,
+            .columns = pane.columns,
+            .rows = pane.rows,
+            .cellX = pane.cellX,
+            .cellY = pane.cellY,
+            .focused = pane.focused,
+        });
+        terminals.pushBack(pane.terminal);
+    }
+    bool anyUpdate = false;
+    for (size_t index = 0; index < paneCount; ++index) {
+        anyUpdate = anyUpdate || frames[index].update != nullptr;
+    }
+    const bool presented = anyUpdate ? composer.renderer->updatePanes(frames.data(), paneCount) : composer.renderer->repaint();
     if (!presented) {
         composer.window->requestFrame();
         return false;
     }
-    // Keep the input-method candidate window anchored to the cursor cell.
-    composer.window->requestTextInputRect((i32)(composer.layout.originX + (u32)(output->cursor.posX) * composer.geometry.cellPixelWidth), (i32)(composer.layout.originY + (u32)(output->cursor.posY) * composer.geometry.cellPixelHeight), composer.geometry.cellPixelWidth, composer.geometry.cellPixelHeight);
-    vterm->consume();
+    if (!anyUpdate) {
+        // The repaint redrew retained cells; no terminal produced an
+        // update for consume() to acknowledge.
+        return true;
+    }
+    size_t focusedIndex = 0;
+    for (size_t index = 0; index < paneCount; ++index) {
+        if (frames[index].focused) {
+            focusedIndex = index;
+            break;
+        }
+    }
+    const PaneFrame& focused = frames[focusedIndex];
+    if (focused.update != nullptr) {
+        // Keep the input-method candidate window anchored to the cursor
+        // cell of the focused pane.
+        composer.window->requestTextInputRect((i32)(composer.layout.originX + ((u32)(focused.cellX) + (u32)(focused.update->cursor.posX)) * composer.geometry.cellPixelWidth), (i32)(composer.layout.originY + ((u32)(focused.cellY) + (u32)(focused.update->cursor.posY)) * composer.geometry.cellPixelHeight), composer.geometry.cellPixelWidth, composer.geometry.cellPixelHeight);
+    }
+    for (size_t index = 0; index < paneCount; ++index) {
+        if (frames[index].update != nullptr) {
+            terminals[index]->consume();
+        }
+    }
     return true;
 }
 
@@ -538,7 +592,12 @@ bool ApplicationImpl::frame(const plt::WindowInfo& info) {
         // The previous renderer died with its surface and dropped its own
         // pool; build a fresh one and repaint everything.
         createRenderer();
-        composer.sessions->activeTerminal()->expose();
+        for (size_t index = 0; index < composer.sessions->visiblePaneCount(); ++index) {
+            VisiblePane pane;
+            if (composer.sessions->visiblePane(index, pane)) {
+                pane.terminal->expose();
+            }
+        }
     }
     return presentTerminal();
 }
@@ -639,11 +698,12 @@ int ApplicationImpl::run(int argc, char* argv[]) {
     );
     composer.installVtHost();
     openDebugTrace(composer);
-#if defined(__APPLE__)
-    // The title-bar tab strip: a fire-and-forget listener over the
-    // NSWindow the render context carries.
-    createCsdTabsUi(*composer.pool, composer);
-#endif
+    createWindowUi(*composer.pool, composer);
+    STD_DEFER {
+        if (composer.windowUi) {
+            composer.windowUi->stop();
+        }
+    };
     composer.config->start();
     STD_DEFER {
         composer.config->stop();
@@ -670,6 +730,10 @@ int ApplicationImpl::run(int argc, char* argv[]) {
     // disconnected; drop it while the connection is still alive.
     composer.renderer = nullptr;
     composer.rendererPool = ObjPool::fromMemory();
+    // The PTY drain thread may keep the application arena alive until exit.
+    for (auto* node = composer.fontResolvers.mutFront(); node != composer.fontResolvers.mutEnd(); node = node->next) {
+        static_cast<FontResolver*>(node)->clearCache();
+    }
     return 0;
 }
 

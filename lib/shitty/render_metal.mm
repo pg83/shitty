@@ -13,6 +13,7 @@
 #include "font_pack.h"
 #include "render_msl.h"
 #include "span_shaper.h"
+#include "pane_dividers.h"
 
 #include <lib/vterm/vterm.h>
 #include <lib/vterm/screen.h>
@@ -125,13 +126,20 @@ namespace {
         u32 hoveredLinkEnd;
         u32 updateCount;
         u32 cursorKeepSelectionFg;
+        // The focused pane's column range in window cells, left in the low
+        // half and right (exclusive) in the high half: a linear selection
+        // run must stop at the divider, not run across the sibling pane.
+        u32 paneColumns;
     };
 
-    static_assert(sizeof(PushConstants) == 120, "Metal push constant layout mismatch");
+    static_assert(sizeof(PushConstants) == 124, "Metal push constant layout mismatch");
 
     struct PresentationState {
         TerminalCursor cursor;
         Rect selection;
+        // The focused pane's rectangle in window cells, captured with the
+        // selection so the shader can bound the run to its own pane.
+        u32 paneColumns = 0;
         Color selectionForeground;
         Color selectionBackground;
         u8 selectionColorMask = 0;
@@ -168,17 +176,20 @@ namespace {
 
         bool initialize();
         bool update(const TerminalUpdate& update) override;
-        bool updateOnce(const TerminalUpdate& update);
+        bool updatePanes(const PaneFrame* frames, size_t count) override;
+        bool updatePanesOnce(const PaneFrame* frames, size_t count);
         bool repaint() override;
 
         void resetFontResources();
         void materializeCells(const TerminalCell* input, GpuCell* output, u16 count, u8 lineAttribute, const TerminalColors& colors);
         bool ensureArenaBuffer(id<MTLBuffer>& buffer, size_t& capacity, size_t& uploaded, size_t needed);
         bool uploadArenas(SpanShaper& shaper, u32 generation);
-        void applySpanStrips(u32 rowIndex, const ScreenRowSpan& span);
-        void assignRowStrips(Screen& shapes, SpanShaper& shaper, u16 row);
-        void overrideOverlayStrips(SpanShaper& shaper, const TerminalUpdate& update);
-        u32 assignStrips(const TerminalUpdate& update);
+        void applySpanStrips(u32 rowIndex, const ScreenRowSpan& span, u16 columns);
+        void assignRowStrips(Screen& shapes, SpanShaper& shaper, u16 row, const PaneFrame& frame);
+        void overrideOverlayStrips(SpanShaper& shaper, const TerminalUpdate& update, const PaneFrame& frame);
+        u32 assignStrips(const TerminalUpdate& update, const PaneFrame& frame);
+        void fillSeparators(const PaneFrame* frames, size_t count);
+        const PaneFrame* paneAt(u16 column, u16 row) const;
         bool ensureTargets(u32 width, u32 height);
         bool ensureCellBuffer(PresentationFrame& frame, size_t count);
         u32 buildCellUpdates(PresentationFrame& frame);
@@ -186,7 +197,7 @@ namespace {
         void waitFrames();
         void destroyTargets();
         void destroyFontResources();
-        void capture(const TerminalUpdate& update);
+        void capture(const TerminalUpdate& update, const PaneFrame& frame);
         static u32 packColor(Color color);
 
         Composer& composer;
@@ -206,12 +217,19 @@ namespace {
         // the strips moved wholesale and everything re-uploads.
         u32 stripGeneration = 0;
         Color clearBackground = composer.opts->vt.bg;
+        Color clearForeground = composer.opts->vt.fg;
+        Color clearPalette8 = composer.opts->vt.fg;
         PresentationFrame frames[framesInFlight];
         u32 currentFrame = 0;
         u32 outputWidth = 0;
         u32 outputHeight = 0;
         Vector<GpuCell> cells;
+        Vector<u8> paneIdentityScratch;
         Vector<ScreenRowSpan> spanScratch;
+        // The rects of the frame being presented, kept for the
+        // double-size line mapping in buildCellUpdates().
+        Vector<PaneFrame> frameRects;
+        bool structureValid = false;
         u16 cellColumns = 0;
         u16 cellRows = 0;
         PresentationState state;
@@ -349,6 +367,7 @@ void MetalRendererImpl::resetFontResources() {
     cellColumns = 0;
     cellRows = 0;
     stateValid = false;
+    structureValid = false;
 }
 
 bool MetalRendererImpl::ensureArenaBuffer(id<MTLBuffer>& buffer, size_t& capacity, size_t& uploaded, size_t needed) {
@@ -404,8 +423,8 @@ bool MetalRendererImpl::uploadArenas(SpanShaper& shaper, u32 generation) {
     return true;
 }
 
-void MetalRendererImpl::applySpanStrips(u32 rowIndex, const ScreenRowSpan& span) {
-    if (span.missing || span.end <= span.begin || span.end > cellColumns) {
+void MetalRendererImpl::applySpanStrips(u32 rowIndex, const ScreenRowSpan& span, u16 columns) {
+    if (span.missing || span.end <= span.begin || span.end > columns) {
         return;
     }
     const u32 stride = (u32)(span.end - span.begin) * composer.geometry.cellPixelWidth;
@@ -416,27 +435,27 @@ void MetalRendererImpl::applySpanStrips(u32 rowIndex, const ScreenRowSpan& span)
     }
 }
 
-void MetalRendererImpl::assignRowStrips(Screen& shapes, SpanShaper& shaper, u16 row) {
-    const u32 rowIndex = (u32)(row)*cellColumns;
+void MetalRendererImpl::assignRowStrips(Screen& shapes, SpanShaper& shaper, u16 row, const PaneFrame& frame) {
+    const u32 rowIndex = ((u32)(frame.cellY) + (u32)(row)) * cellColumns + frame.cellX;
     GpuCell* const rowCells = cells.mutData() + rowIndex;
-    for (u16 column = 0; column < cellColumns; ++column) {
+    for (u16 column = 0; column < frame.columns; ++column) {
         rowCells[column].strip = stripNone;
         rowCells[column].stripStride = 0;
     }
     const ScreenRowRef rowRef = shapes.viewRow(row);
-    const size_t count = shaper.rowSpans(rowRef.cells, cellColumns, rowRef.id, spanScratch.mutData());
+    const size_t count = shaper.rowSpans(rowRef.cells, frame.columns, rowRef.id, spanScratch.mutData());
     for (size_t index = 0; index < count; ++index) {
-        applySpanStrips(rowIndex, spanScratch[index]);
+        applySpanStrips(rowIndex, spanScratch[index], frame.columns);
     }
 }
 
-void MetalRendererImpl::overrideOverlayStrips(SpanShaper& shaper, const TerminalUpdate& update) {
+void MetalRendererImpl::overrideOverlayStrips(SpanShaper& shaper, const TerminalUpdate& update, const PaneFrame& frame) {
     if (update.overlayCount == 0) {
         return;
     }
     // The preedit preview covers the underlying strips wholesale: its
     // blank cells hide the text below them.
-    const u32 rowIndex = (u32)(update.overlayRow) * cellColumns;
+    const u32 rowIndex = ((u32)(frame.cellY) + (u32)(update.overlayRow)) * cellColumns + frame.cellX;
     for (u32 index = 0; index < update.overlayCount; ++index) {
         GpuCell& cell = cells.mut(rowIndex + update.overlayColumn + index);
         cell.strip = stripNone;
@@ -444,16 +463,16 @@ void MetalRendererImpl::overrideOverlayStrips(SpanShaper& shaper, const Terminal
     }
     const size_t count = shaper.shapeCells(update.overlayCells, update.overlayCount, update.overlayColumn, spanScratch.mutData());
     for (size_t index = 0; index < count; ++index) {
-        applySpanStrips(rowIndex, spanScratch[index]);
+        applySpanStrips(rowIndex, spanScratch[index], frame.columns);
     }
 }
 
-u32 MetalRendererImpl::assignStrips(const TerminalUpdate& update) {
+u32 MetalRendererImpl::assignStrips(const TerminalUpdate& update, const PaneFrame& frame) {
     Screen& shapes = *update.shapes;
     SpanShaper& shaper = *composer.shaper;
     spanScratch.clear();
-    spanScratch.grow(cellColumns);
-    while (spanScratch.length() < cellColumns) {
+    spanScratch.grow(frame.columns);
+    while (spanScratch.length() < frame.columns) {
         spanScratch.pushBack({});
     }
     // A shaping pass can collect the arenas and move every strip assigned
@@ -461,12 +480,79 @@ u32 MetalRendererImpl::assignStrips(const TerminalUpdate& update) {
     u32 generation;
     do {
         generation = shaper.spanGeneration();
-        for (u16 row = 0; row < cellRows; ++row) {
-            assignRowStrips(shapes, shaper, row);
+        for (u16 row = 0; row < frame.rows; ++row) {
+            assignRowStrips(shapes, shaper, row, frame);
         }
-        overrideOverlayStrips(shaper, update);
+        overrideOverlayStrips(shaper, update, frame);
     } while (generation != shaper.spanGeneration());
     return generation;
+}
+
+const PaneFrame* MetalRendererImpl::paneAt(u16 column, u16 row) const {
+    for (size_t index = 0; index < frameRects.length(); ++index) {
+        const PaneFrame& frame = frameRects[index];
+        if (column >= frame.cellX && column < frame.cellX + frame.columns && row >= frame.cellY && row < frame.cellY + frame.rows) {
+            return &frame;
+        }
+    }
+    return nullptr;
+}
+
+namespace {
+    static Color blendDivider(Color foreground, Color background, u32 foreground255) {
+        return {
+            (u8)(((u32)(foreground.red) * foreground255 + (u32)(background.red) * (255 - foreground255)) / 255),
+            (u8)(((u32)(foreground.green) * foreground255 + (u32)(background.green) * (255 - foreground255)) / 255),
+            (u8)(((u32)(foreground.blue) * foreground255 + (u32)(background.blue) * (255 - foreground255)) / 255),
+        };
+    }
+}
+
+void MetalRendererImpl::fillSeparators(const PaneFrame* frames, size_t count) {
+    // Cells no pane covers draw as the divider between splits: a thin
+    // box-drawing line through the separator cell - a vertical stroke,
+    // horizontal stroke or cross where a vertical separator column
+    // meets a horizontal separator row -
+    // in the theme's palette colour 8 blended toward the background
+    // (the foreground when a scheme gives colour 8 the background
+    // itself); beside the focused pane the blend runs brighter, in the
+    // theme foreground. The rest of the cell stays padding colour, so
+    // a split costs a stroke of ink, not a character cell. Cells with
+    // no pane neighbour at all are plain padding.
+    const Color dividerBase = clearPalette8 == clearBackground ? clearForeground : clearPalette8;
+    const Color divider = blendDivider(dividerBase, clearBackground, 180);
+    const Color dividerActive = blendDivider(clearForeground, clearBackground, 170);
+    const PaneFrame* focused = nullptr;
+    for (size_t index = 0; index < count; ++index) {
+        if (frames[index].focused) {
+            focused = &frames[index];
+            break;
+        }
+    }
+    const auto coveredAt = [&](int column, int row) {
+        return column >= 0 && row >= 0 && column < (int)(cellColumns) && row < (int)(cellRows) && paneCoversAny(frames, count, column, row);
+    };
+    GpuCell padding;
+    padding.background = packColor(clearBackground);
+    padding.foreground = padding.background;
+    for (u32 row = 0; row < cellRows; ++row) {
+        for (u32 column = 0; column < cellColumns; ++column) {
+            if (coveredAt((int)(column), (int)(row))) {
+                continue;
+            }
+            const bool vertical = paneSeparatorColumn(frames, count, (int)(column));
+            const bool horizontal = paneSeparatorRow(frames, count, (int)(row));
+            if (!vertical && !horizontal) {
+                cells.mut(row * cellColumns + column) = padding;
+                continue;
+            }
+            const bool touchesFocused = focused != nullptr && paneBesideFocused(*focused, (int)(column), (int)(row));
+            GpuCell separator = padding;
+            separator.codepoint = vertical && horizontal ? 0x253c : vertical ? 0x2502 : 0x2500;
+            separator.foreground = packColor(touchesFocused ? dividerActive : divider);
+            cells.mut(row * cellColumns + column) = separator;
+        }
+    }
 }
 
 void MetalRendererImpl::materializeCells(const TerminalCell* input, GpuCell* outputCells, u16 count, u8 lineAttribute, const TerminalColors& colors) {
@@ -567,7 +653,7 @@ u32 MetalRendererImpl::buildCellUpdates(PresentationFrame& frame) {
         const u32 sourceRow = sourceIndex / cellColumns;
         const u32 sourceColumn = sourceIndex - sourceRow * cellColumns;
         const u32 rowIndex = sourceRow * cellColumns;
-        const u8 lineAttribute = (u8)(cells[rowIndex].lineAttribute);
+        const u8 lineAttribute = (u8)(cells[sourceIndex].lineAttribute);
         if (lineAttribute == 0) {
             GpuCell cell = cells[sourceIndex];
             if ((cell.attributes & gpuDoubleWidth) != 0 && (sourceColumn + 1 >= cellColumns || (cells[sourceIndex + 1].attributes & gpuDoubleWidthContinuation) == 0)) {
@@ -576,12 +662,20 @@ u32 MetalRendererImpl::buildCellUpdates(PresentationFrame& frame) {
             updates[updateCount++] = {sourceIndex, sourceIndex, cell};
             continue;
         }
-        const u32 outputColumn = sourceColumn * 2;
-        if (outputColumn >= cellColumns) {
+        // Double-size lines double within their pane: the mapping is
+        // pane-local, so a split pane's wide text cannot spill into its
+        // neighbour.
+        const PaneFrame* const pane = paneAt((u16)(sourceColumn), (u16)(sourceRow));
+        if (pane == nullptr) {
+            continue;
+        }
+        const u32 localColumn = sourceColumn - pane->cellX;
+        const u32 outputColumn = pane->cellX + localColumn * 2;
+        if (localColumn * 2 >= pane->columns) {
             continue;
         }
         updates[updateCount++] = {sourceIndex, rowIndex + outputColumn, cells[sourceIndex]};
-        if (outputColumn + 1 < cellColumns) {
+        if (localColumn * 2 + 1 < pane->columns) {
             updates[updateCount++] = {sourceIndex, rowIndex + outputColumn + 1, cells[sourceIndex]};
         }
     }
@@ -592,9 +686,16 @@ u32 MetalRendererImpl::packColor(Color color) {
     return (u32)(color.red) | ((u32)(color.green) << 8) | ((u32)(color.blue) << 16);
 }
 
-void MetalRendererImpl::capture(const TerminalUpdate& update) {
+void MetalRendererImpl::capture(const TerminalUpdate& update, const PaneFrame& frame) {
     state.cursor = update.cursor;
+    state.cursor.posX += (i32)(frame.cellX);
+    state.cursor.posY += (i32)(frame.cellY);
     state.selection = update.snappedSelection;
+    state.selection.tl.x += (i32)(frame.cellX);
+    state.selection.tl.y += (i32)(frame.cellY);
+    state.selection.br.x += (i32)(frame.cellX);
+    state.selection.br.y += (i32)(frame.cellY);
+    state.paneColumns = packPaneColumns(frame);
     state.selectionForeground = update.selectionForeground;
     state.selectionBackground = update.selectionBackground;
     state.selectionColorMask = update.selectionColorMask;
@@ -695,6 +796,7 @@ bool MetalRendererImpl::draw() {
         state.hoveredLinkEnd,
         updateCount,
         composer.opts->cursorKeepSelectionFg ? 1u : 0u,
+        state.paneColumns,
     };
 
     // The spirv-cross assignment for this shader: push constants at
@@ -736,9 +838,21 @@ bool MetalRendererImpl::repaint() {
 }
 
 bool MetalRendererImpl::update(const TerminalUpdate& update) {
+    const PaneFrame frame{
+        .update = &update,
+        .columns = composer.geometry.columns,
+        .rows = composer.geometry.rows,
+        .cellX = 0,
+        .cellY = 0,
+        .focused = true,
+    };
+    return updatePanes(&frame, 1);
+}
+
+bool MetalRendererImpl::updatePanes(const PaneFrame* frames, size_t count) {
     for (;;) {
         try {
-            return updateOnce(update);
+            return updatePanesOnce(frames, count);
         } catch (const FontFaceMiss& miss) {
             // Lost-surface style: adopt a face for the missed cluster (or
             // record that nothing serves it) and re-run the frame.
@@ -747,8 +861,8 @@ bool MetalRendererImpl::update(const TerminalUpdate& update) {
     }
 }
 
-bool MetalRendererImpl::updateOnce(const TerminalUpdate& update) {
-    if (!ready || update.colors == nullptr) {
+bool MetalRendererImpl::updatePanesOnce(const PaneFrame* frames, size_t count) {
+    if (!ready || count == 0) {
         return false;
     }
     const u32 width = composer.layout.pixelWidth;
@@ -757,44 +871,169 @@ bool MetalRendererImpl::updateOnce(const TerminalUpdate& update) {
     if (width == 0 || height == 0 || cellCount == 0 || !ensureTargets(width, height)) {
         return false;
     }
-
-    const bool shapeChanged = cellColumns != composer.geometry.columns || cellRows != composer.geometry.rows || cells.length() != cellCount;
-    if (shapeChanged) {
-        // A reshaped grid needs every row before the retained cells mean
-        // anything.
-        if (update.rowCount != composer.geometry.rows) {
+    size_t focusedIndex = 0;
+    for (size_t index = 0; index < count; ++index) {
+        if (frames[index].focused) {
+            focusedIndex = index;
+            break;
+        }
+    }
+    const bool windowChanged = !structureValid || cellColumns != composer.geometry.columns || cellRows != composer.geometry.rows || cells.length() != cellCount;
+    // A pane whose rectangle moved or resized needs every row before
+    // its retained cells mean anything; a pane that kept its rectangle
+    // redraws from retention. Demanding full rows from every pane after
+    // any structural change would reject forever: closing one pane
+    // leaves the others' rectangles (and terminals) untouched, so they
+    // never re-emit.
+    Vector<u8>& paneIdentity = paneIdentityScratch;
+    paneIdentity.clear();
+    paneIdentity.zero(count);
+    for (size_t index = 0; index < count; ++index) {
+        const PaneFrame& frame = frames[index];
+        // A rect outside the window grid would write past the retained
+        // cells; refuse the frame instead of corrupting memory.
+        if ((u32)(frame.cellX) + frame.columns > composer.geometry.columns || (u32)(frame.cellY) + frame.rows > composer.geometry.rows) {
             return false;
         }
-        for (size_t index = 0; index < update.rowCount; ++index) {
-            if (update.rows[index].cells == nullptr || update.rows[index].row != index) {
+        const PaneFrame* const previous = index < frameRects.length() ? &frameRects[index] : nullptr;
+        // A different pane in this slot: its retained cells describe
+        // the previous occupant. Unlike a moved/resized rectangle this
+        // demands no full rows - the session re-exposes the new
+        // occupant on the structural change that moved it here, and
+        // until its rows land the slot blanks below rather than
+        // presenting another terminal's text.
+        if (previous != nullptr && previous->paneId != 0 && frame.paneId != 0 && previous->paneId != frame.paneId) {
+            paneIdentity.mut(index) = 1;
+        }
+        const bool paneChanged = windowChanged || previous == nullptr || previous->columns != frame.columns || previous->rows != frame.rows || previous->cellX != frame.cellX || previous->cellY != frame.cellY;
+        if (!paneChanged) {
+            continue;
+        }
+        if (frame.update == nullptr || frame.update->colors == nullptr || frame.update->rowCount != frame.rows) {
+            return false;
+        }
+        for (size_t rowAt = 0; rowAt < frame.update->rowCount; ++rowAt) {
+            if (frame.update->rows[rowAt].cells == nullptr || frame.update->rows[rowAt].row != rowAt) {
                 return false;
             }
         }
+    }
+    for (size_t index = 0; index < count; ++index) {
+        const PaneFrame& frame = frames[index];
+        if (frame.update == nullptr) {
+            continue;
+        }
+        const TerminalUpdate& update = *frame.update;
+        if (update.colors == nullptr) {
+            return false;
+        }
+        for (size_t rowAt = 0; rowAt < update.rowCount; ++rowAt) {
+            if (update.rows[rowAt].cells == nullptr || update.rows[rowAt].row >= frame.rows) {
+                return false;
+            }
+        }
+        if (update.overlayCount != 0 && update.overlayCells != nullptr && (update.overlayRow >= frame.rows || (size_t)(update.overlayColumn) + update.overlayCount > frame.columns)) {
+            return false;
+        }
+    }
+    if (frames[focusedIndex].update != nullptr && frames[focusedIndex].update->colors != nullptr) {
+        // The padding follows the live default background (OSC 11).
+        clearBackground = frames[focusedIndex].update->colors->defaultBackground;
+        clearForeground = frames[focusedIndex].update->colors->defaultForeground;
+        clearPalette8 = frames[focusedIndex].update->colors->palette[8];
+    }
+    if (windowChanged) {
         cells.zero(cellCount);
         cellColumns = composer.geometry.columns;
         cellRows = composer.geometry.rows;
+        structureValid = true;
     }
-
-    for (size_t index = 0; index < update.rowCount; ++index) {
-        const TerminalRow& row = update.rows[index];
-        if (row.cells == nullptr || row.row >= cellRows) {
+    frameRects.clear();
+    for (size_t index = 0; index < count; ++index) {
+        frameRects.pushBack(frames[index]);
+    }
+    fillSeparators(frames, count);
+    // Slots a different pane now owns: blank the previous occupant's
+    // cells before this frame's rows materialize over them.
+    for (size_t index = 0; index < count; ++index) {
+        if (paneIdentity[index] == 0) {
+            continue;
+        }
+        const PaneFrame& frame = frames[index];
+        for (u32 rowAt = 0; rowAt < frame.rows; ++rowAt) {
+            const u32 destRow = ((u32)(frame.cellY) + rowAt) * cellColumns + frame.cellX;
+            for (u16 column = 0; column < frame.columns; ++column) {
+                cells.mut(destRow + column) = GpuCell{};
+            }
+        }
+    }
+    const u32 generationAtStart = composer.shaper != nullptr ? composer.shaper->spanGeneration() : stripGeneration;
+    for (size_t index = 0; index < count; ++index) {
+        const PaneFrame& frame = frames[index];
+        if (frame.update == nullptr) {
+            continue;
+        }
+        const TerminalUpdate& update = *frame.update;
+        for (size_t rowAt = 0; rowAt < update.rowCount; ++rowAt) {
+            const TerminalRow& row = update.rows[rowAt];
+            const u32 destRow = ((u32)(frame.cellY) + (u32)(row.row)) * cellColumns + frame.cellX;
+            materializeCells(row.cells, cells.mutData() + destRow, frame.columns, row.lineAttribute, *update.colors);
+        }
+        if (update.overlayCount != 0 && update.overlayCells != nullptr && update.overlayRow < frame.rows && (size_t)(update.overlayColumn) + update.overlayCount <= frame.columns) {
+            // The preview covers the row content beneath it.
+            const u32 destRow = ((u32)(frame.cellY) + (u32)(update.overlayRow)) * cellColumns + frame.cellX + update.overlayColumn;
+            materializeCells(update.overlayCells, cells.mutData() + destRow, update.overlayCount, 0, *update.colors);
+        }
+    }
+    // One shared shaper serves every pane: shaping a later pane can
+    // collect the arenas and move the strips an earlier pane was just
+    // assigned, so redo the shaping pass over every pane until a whole
+    // pass completes within one generation (assignStrips already
+    // closes its own pane within one generation; this closes the
+    // frame).
+    u32 arenaGeneration = stripGeneration;
+    bool shaped = false;
+    if (composer.shaper != nullptr) {
+        u32 passBegin;
+        do {
+            passBegin = composer.shaper->spanGeneration();
+            shaped = false;
+            for (size_t index = 0; index < count; ++index) {
+                const PaneFrame& frame = frames[index];
+                if (frame.update == nullptr || frame.update->shapes == nullptr) {
+                    continue;
+                }
+                arenaGeneration = assignStrips(*frame.update, frame);
+                shaped = true;
+            }
+        } while (shaped && passBegin != composer.shaper->spanGeneration());
+    }
+    if (shaped && composer.shaper->spanGeneration() != generationAtStart) {
+        // The collection above also stranded the strip offsets of any
+        // pane that carried no shapes this frame: its retained cells
+        // point into the dead arena. Ask those terminals for a full
+        // expose and refuse this frame; the caller retries with their
+        // rows present and the pass above binds every pane fresh.
+        // (No terminal to ask - a synthetic frame - accepts the frame
+        // rather than rejecting it forever.)
+        bool stranded = false;
+        for (size_t index = 0; index < count; ++index) {
+            const PaneFrame& frame = frames[index];
+            if ((frame.update == nullptr || frame.update->shapes == nullptr) && frame.terminal != nullptr) {
+                frame.terminal->activate();
+                stranded = true;
+            }
+        }
+        if (stranded) {
             return false;
         }
-        materializeCells(row.cells, cells.mutData() + (size_t)(row.row) * cellColumns, cellColumns, row.lineAttribute, *update.colors);
     }
-    if (update.overlayCount != 0 && update.overlayCells != nullptr && update.overlayRow < cellRows && (size_t)(update.overlayColumn) + update.overlayCount <= cellColumns) {
-        // The preview covers the row content beneath it.
-        materializeCells(update.overlayCells, cells.mutData() + (size_t)(update.overlayRow) * cellColumns + update.overlayColumn, update.overlayCount, 0, *update.colors);
+    if (shaped && !uploadArenas(*composer.shaper, arenaGeneration)) {
+        return false;
     }
-    if (update.shapes != nullptr) {
-        const u32 generation = assignStrips(update);
-        if (!uploadArenas(*composer.shaper, generation)) {
-            return false;
-        }
+    if (frames[focusedIndex].update != nullptr) {
+        capture(*frames[focusedIndex].update, frames[focusedIndex]);
     }
-    // The padding follows the live default background (OSC 11).
-    clearBackground = update.colors->defaultBackground;
-    capture(update);
     return draw();
 }
 

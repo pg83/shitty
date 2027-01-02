@@ -21,6 +21,13 @@ struct TerminalLayout {
     u16 borderPixels = 0;
     u16 originX = 0;
     u16 originY = 0;
+    // Framebuffer pixels reserved inside the window by chrome on each
+    // edge (an in-window tab strip). The grid and the text origin live
+    // in what remains; pixelWidth/pixelHeight stay the full drawable.
+    u16 insetLeft = 0;
+    u16 insetTop = 0;
+    u16 insetRight = 0;
+    u16 insetBottom = 0;
 };
 
 // Logical window coordinates to framebuffer pixels, before placement.

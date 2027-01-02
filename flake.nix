@@ -152,6 +152,7 @@
             ]
             ++ lib.optionals stdenv.hostPlatform.isLinux [
               libxkbcommon
+              gtk3
               vulkan-headers
               vulkan-loader
               wayland

@@ -486,4 +486,205 @@ STD_TEST_SUITE(ReferenceRenderer) {
         STD_INSIST(!cellHasInk(image, width, height, 0, {4, 5, 6}));
         STD_INSIST(!cellHasInk(image, width, height, 1, {4, 5, 6}));
     }
+    STD_TEST(PaneUpdatesAcceptRetainedPanesAfterStructureChange) {
+        auto pool = ObjPool::fromMemory();
+        Composer& composer = *pool->make<Composer>(pool.mutPtr());
+        FakeFontpack fonts;
+        configure(composer, fonts, 5, 2, 1, 1);
+        ReferenceFixture fixture(composer);
+        TerminalColors colors;
+        colors.defaultForeground = {255, 255, 255};
+        colors.defaultBackground = {0, 0, 0};
+        colors.palette[8] = {120, 120, 120};
+
+        TerminalCell leftCells[4];
+        TerminalCell rightCells[4];
+        for (size_t at = 0; at < 4; ++at) {
+            leftCells[at] = coloredCell({255, 255, 255}, {100, 0, 0});
+            rightCells[at] = coloredCell({255, 255, 255}, {0, 0, 100});
+        }
+        TerminalRow leftRows[2] = {
+            {leftCells, 0, 0},
+            {leftCells + 2, 1, 0},
+        };
+        TerminalRow rightRows[2] = {
+            {rightCells, 0, 0},
+            {rightCells + 2, 1, 0},
+        };
+        TerminalUpdate leftUpdate;
+        leftUpdate.rows = leftRows;
+        leftUpdate.rowCount = 2;
+        leftUpdate.colors = &colors;
+        TerminalUpdate rightUpdate;
+        rightUpdate.rows = rightRows;
+        rightUpdate.rowCount = 2;
+        rightUpdate.colors = &colors;
+
+        PaneFrame frames[2] = {
+            {.update = &leftUpdate, .columns = 2, .rows = 2, .cellX = 0, .cellY = 0, .focused = false},
+            {.update = &rightUpdate, .columns = 2, .rows = 2, .cellX = 3, .cellY = 0, .focused = true},
+        };
+        STD_INSIST(fixture.renderer->updatePanes(frames, 2));
+        ReferenceImage image = fixture.renderer->image();
+        STD_INSIST(pixel(image, 0, 0) == (Color{100, 0, 0}));
+        STD_INSIST(pixel(image, 4, 0) == (Color{0, 0, 100}));
+        // The separator column carries the theme divider blend,
+        // brightened beside the focused (right) pane.
+        STD_INSIST(pixel(image, 2, 0) == (Color{170, 170, 170}));
+
+        // A structural change whose left pane kept its rectangle: its
+        // terminal emits nothing new, so the frame
+        // must present from retention, with only the right pane's
+        // damaged row repainting. Demanding full rows from the left
+        // pane here froze the app on close-pane: every frame rejected,
+        // forever.
+        TerminalCell rightRowCells[2];
+        rightRowCells[0] = coloredCell({255, 255, 255}, {0, 100, 0});
+        rightRowCells[1] = coloredCell({255, 255, 255}, {0, 100, 0});
+        TerminalRow rightPartial[1] = {{rightRowCells, 1, 0}};
+        TerminalUpdate rightPartialUpdate;
+        rightPartialUpdate.rows = rightPartial;
+        rightPartialUpdate.rowCount = 1;
+        rightPartialUpdate.colors = &colors;
+        PaneFrame next[2] = {
+            {.update = nullptr, .columns = 2, .rows = 2, .cellX = 0, .cellY = 0, .focused = true},
+            {.update = &rightPartialUpdate, .columns = 2, .rows = 2, .cellX = 3, .cellY = 0, .focused = false},
+        };
+        STD_INSIST(fixture.renderer->updatePanes(next, 2));
+        image = fixture.renderer->image();
+        STD_INSIST(pixel(image, 0, 0) == (Color{100, 0, 0}));
+        STD_INSIST(pixel(image, 3, 1) == (Color{0, 100, 0}));
+        STD_INSIST(pixel(image, 3, 0) == (Color{0, 0, 100}));
+    }
+    STD_TEST(PaneSlotIdentityChangeBlanksRetainedCells) {
+        // A slot's retained cells belong to the pane that owned the
+        // slot. When a tab switch or a pane close puts a different
+        // pane in the slot at the same rectangle, a partial (or
+        // absent) update from the new pane must not amend the previous
+        // occupant's text into a blend of two terminals: the slot
+        // blanks and the new pane's rows redraw what they cover.
+        auto pool = ObjPool::fromMemory();
+        Composer& composer = *pool->make<Composer>(pool.mutPtr());
+        FakeFontpack fonts;
+        configure(composer, fonts, 5, 2, 1, 1);
+        ReferenceFixture fixture(composer);
+        TerminalColors colors;
+        colors.defaultForeground = {255, 255, 255};
+        colors.defaultBackground = {0, 0, 0};
+        colors.palette[8] = {120, 120, 120};
+
+        TerminalCell leftCells[4];
+        TerminalCell rightCells[4];
+        for (size_t at = 0; at < 4; ++at) {
+            leftCells[at] = coloredCell({255, 255, 255}, {100, 0, 0});
+            rightCells[at] = coloredCell({255, 255, 255}, {0, 0, 100});
+        }
+        TerminalRow leftRows[2] = {
+            {leftCells, 0, 0},
+            {leftCells + 2, 1, 0},
+        };
+        TerminalRow rightRows[2] = {
+            {rightCells, 0, 0},
+            {rightCells + 2, 1, 0},
+        };
+        TerminalUpdate leftUpdate;
+        leftUpdate.rows = leftRows;
+        leftUpdate.rowCount = 2;
+        leftUpdate.colors = &colors;
+        TerminalUpdate rightUpdate;
+        rightUpdate.rows = rightRows;
+        rightUpdate.rowCount = 2;
+        rightUpdate.colors = &colors;
+
+        PaneFrame frames[2] = {
+            {.update = &leftUpdate, .paneId = 11, .columns = 2, .rows = 2, .cellX = 0, .cellY = 0, .focused = true},
+            {.update = &rightUpdate, .paneId = 22, .columns = 2, .rows = 2, .cellX = 3, .cellY = 0, .focused = false},
+        };
+        STD_INSIST(fixture.renderer->updatePanes(frames, 2));
+        ReferenceImage image = fixture.renderer->image();
+        STD_INSIST(pixel(image, 0, 0) == (Color{100, 0, 0}));
+        STD_INSIST(pixel(image, 3, 0) == (Color{0, 0, 100}));
+
+        // A different pane takes the left slot at the same rectangle
+        // and reports only its second row. The first row must not
+        // keep showing the previous pane's red; the right pane (same
+        // identity, no update) keeps its retained blue.
+        TerminalCell newLeftRow[2];
+        newLeftRow[0] = coloredCell({255, 255, 255}, {0, 100, 0});
+        newLeftRow[1] = coloredCell({255, 255, 255}, {0, 100, 0});
+        TerminalRow newLeftRows[1] = {{newLeftRow, 1, 0}};
+        TerminalUpdate newLeftUpdate;
+        newLeftUpdate.rows = newLeftRows;
+        newLeftUpdate.rowCount = 1;
+        newLeftUpdate.colors = &colors;
+        PaneFrame next[2] = {
+            {.update = &newLeftUpdate, .paneId = 33, .columns = 2, .rows = 2, .cellX = 0, .cellY = 0, .focused = true},
+            {.update = nullptr, .paneId = 22, .columns = 2, .rows = 2, .cellX = 3, .cellY = 0, .focused = false},
+        };
+        STD_INSIST(fixture.renderer->updatePanes(next, 2));
+        image = fixture.renderer->image();
+        STD_INSIST(pixel(image, 0, 0) != (Color{100, 0, 0}));
+        STD_INSIST(pixel(image, 0, 1) == (Color{0, 100, 0}));
+        STD_INSIST(pixel(image, 3, 0) == (Color{0, 0, 100}));
+
+        // Another new pane in the same slot, this time with no update
+        // at all: the slot blanks outright instead of presenting the
+        // previous pane's green row.
+        PaneFrame idle[2] = {
+            {.update = nullptr, .paneId = 44, .columns = 2, .rows = 2, .cellX = 0, .cellY = 0, .focused = true},
+            {.update = nullptr, .paneId = 22, .columns = 2, .rows = 2, .cellX = 3, .cellY = 0, .focused = false},
+        };
+        STD_INSIST(fixture.renderer->updatePanes(idle, 2));
+        image = fixture.renderer->image();
+        STD_INSIST(pixel(image, 0, 1) != (Color{0, 100, 0}));
+        STD_INSIST(pixel(image, 3, 0) == (Color{0, 0, 100}));
+    }
+    STD_TEST(PaneSeparatorJunctionDrawsCross) {
+        // Four panes around one crossing: the junction cell (2,2) has
+        // separator cells on all four orthogonal sides, so deriving
+        // the strokes from neighbouring covered cells painted it as
+        // plain padding - a one-cell black gap where the vertical and
+        // horizontal dividers meet. The strokes come from pane edges.
+        auto pool = ObjPool::fromMemory();
+        Composer& composer = *pool->make<Composer>(pool.mutPtr());
+        FakeFontpack fonts;
+        configure(composer, fonts, 5, 5, 1, 1);
+        ReferenceFixture fixture(composer);
+        TerminalColors colors;
+        colors.defaultForeground = {255, 255, 255};
+        colors.defaultBackground = {0, 0, 0};
+        colors.palette[8] = {120, 120, 120};
+
+        TerminalCell cells[4];
+        TerminalRow rows[2] = {
+            {cells, 0, 0},
+            {cells + 2, 1, 0},
+        };
+        for (size_t at = 0; at < 4; ++at) {
+            cells[at] = coloredCell({255, 255, 255}, {100, 0, 0});
+        }
+        TerminalUpdate updates[4];
+        for (size_t at = 0; at < 4; ++at) {
+            updates[at].rows = rows;
+            updates[at].rowCount = 2;
+            updates[at].colors = &colors;
+        }
+        PaneFrame frames[4] = {
+            {.update = &updates[0], .columns = 2, .rows = 2, .cellX = 0, .cellY = 0, .focused = false},
+            {.update = &updates[1], .columns = 2, .rows = 2, .cellX = 3, .cellY = 0, .focused = false},
+            {.update = &updates[2], .columns = 2, .rows = 2, .cellX = 0, .cellY = 3, .focused = false},
+            {.update = &updates[3], .columns = 2, .rows = 2, .cellX = 3, .cellY = 3, .focused = true},
+        };
+        STD_INSIST(fixture.renderer->updatePanes(frames, 4));
+        ReferenceImage image = fixture.renderer->image();
+        // The junction carries the cross in the focused blend: it
+        // touches the focused (bottom-right) pane diagonally.
+        STD_INSIST(pixel(image, 2, 2) == (Color{170, 170, 170}));
+        // Straight runs beside unfocused panes keep the dim blend.
+        STD_INSIST(pixel(image, 2, 0) == (Color{85, 85, 85}));
+        STD_INSIST(pixel(image, 0, 2) == (Color{85, 85, 85}));
+        // Runs beside the focused pane take the bright blend.
+        STD_INSIST(pixel(image, 4, 2) == (Color{170, 170, 170}));
+        STD_INSIST(pixel(image, 2, 4) == (Color{170, 170, 170}));
+    }
 }

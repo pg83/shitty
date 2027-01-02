@@ -43,7 +43,7 @@ chmod 755 "$output_app/Contents/MacOS/$executable_name"
 # CFBundleShortVersionString/CFBundleVersion come from the binary itself
 # (build.py stamps -DSHITTY_VERSION as today's date), so the plist can never
 # drift from what `-version` actually reports.
-version=$("$output_app/Contents/MacOS/$executable_name" -version | awk '{print $2}')
+version=$("$output_app/Contents/MacOS/$executable_name" -version | awk 'NR==1 {print $2}')
 if [ -z "$version" ]; then
     echo "could not read a version out of $executable_name -version" >&2
     exit 1

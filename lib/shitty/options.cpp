@@ -44,7 +44,6 @@ using namespace stl;
 extern "C" char** environ;
 
 namespace {
-
     enum class OptionKind {
         NoArg,
         SepArg,
@@ -78,7 +77,6 @@ namespace {
     #endif
 
     static const OptionDesc optionsTable[] = {
-
         {"altScroll", OptionKind::NoArg, "true", "false", "Alternate scroll mode"},
         {"autoCopy", OptionKind::NoArg, "true", "false", "Sync primary to clipboard"},
         {"bg", OptionKind::SepArg, nullptr, "#000", "Background color"},
@@ -112,6 +110,7 @@ namespace {
         {"saveLines", OptionKind::SepArg, nullptr, "500", "Lines of scrollback history"},
         {"shell", OptionKind::SepArg, nullptr, nullptr, "Shell program to run"},
         {"showWraps", OptionKind::NoArg, "true", "false", "Show wrap marks at right margin"},
+        {"tabPosition", OptionKind::SepArg, nullptr, "top", "Tab strip position: top, bottom, left or right"},
         {"title", OptionKind::SepArg, nullptr, nullptr, "Window title"},
         {"titleFallback", OptionKind::SepArg, nullptr, "process", "Title when the app sets none: process or none"},
         {"unicodeWidths", OptionKind::SepArg, nullptr, "0", "Unicode version for character widths; 0 matches the system libc"},
@@ -122,7 +121,6 @@ namespace {
     };
 
     static const ResourceDesc resourceTable[] = {
-
         {"altSendsEscape", "true", "Encode Alt key as ESC prefix"},
         {"modifyOtherKeys", "1", "Key modifier encoding level; 0..2"},
         {"allowOsc52Read", "false", "Allow applications to read clipboard via OSC 52"},
@@ -211,7 +209,6 @@ Vector<StringView>* OptionsParser::configList(StringView name) {
 }
 
 namespace {
-
     static void writeSpaces(ZeroCopyOutput& output, size_t count) {
         static constexpr u8 spaces[] = u8"                                ";
         while (count != 0) {
@@ -250,7 +247,6 @@ bool OptionsParser::isConfigurableOption(StringView name) const {
 }
 
 namespace {
-
     // Fills configFile/configFonts from the SAX events of one TOML
     // document. A config problem must not keep the terminal from starting:
     // everything suspicious is a warning on stderr and the entry is
@@ -435,7 +431,6 @@ bool ConfigSink::tomlKey(const StringView* segments, size_t count) {
 }
 
 namespace {
-
     // A TOML integer as a Unicode codepoint: decimal or the 0x/0o/0b
     // forms, underscores already stripped by the parser, capped at
     // U+10FFFF. Negative values and overflow fail.
@@ -600,7 +595,6 @@ void ConfigSink::tomlError(size_t line, StringView message) {
 }
 
 namespace {
-
     // The first pass over a config file: collects the import list and
     // nothing else. Quiet on purpose - the second pass reports every
     // problem once.
@@ -681,7 +675,6 @@ void ImportScanSink::tomlError(size_t, StringView) {
 }
 
 namespace {
-
     // Expands ${NAME} from the process environment anywhere in the config
     // text before parsing. Deliberately simple: one pass over the whole
     // environment, replacing every occurrence of each variable. Appending
@@ -738,6 +731,7 @@ void OptionsParser::loadConfigFile() {
             path << StringView(home) << StringView(u8"/.config/") << brand.identifier() << StringView(u8"/") << brand.identifier() << StringView(u8".toml");
         }
     }
+    configPath = pool.intern(StringView(path));
     loadConfigFrom(StringView(path), required, 0);
 }
 
@@ -841,7 +835,6 @@ bool OptionsParser::get(const char* name, StringView& out, OptionSource* src) {
 }
 
 namespace {
-
     // Whitespace around the number and a sign pass, anything else fails.
     static bool parseNumber(StringView text, long& out) {
         i64 parsed = 0;
@@ -934,7 +927,6 @@ void OptionsParser::getGeometry(u16& outCols, u16& outRows) {
 }
 
 namespace {
-
     static u8 convHexDigit(const char* name, const char ch) {
         if (ch >= '0' && ch <= '9') {
             return ch - '0';
@@ -976,7 +968,6 @@ namespace {
         sysO << StringView(u8"Error: ") << message << StringView(u8"!\nTry -help for usage options.") << endL;
         exit(-1);
     }
-
 }
 
 OptionsParser::OptionsParser(ObjPool& owner, Brand& brand_, char** argv, int argc, OptionsLoad load_, bool desktopLaunch_)
@@ -1206,6 +1197,19 @@ void OptionsParser::parse() {
             titleFallbackProcess = false;
         } else {
             raiseError(StringView(u8"-titleFallback: expected process or none"));
+        }
+        StringView tabPositionText;
+        get("tabPosition", tabPositionText);
+        if (tabPositionText == StringView(u8"top")) {
+            tabPosition = TabPosition::Top;
+        } else if (tabPositionText == StringView(u8"bottom")) {
+            tabPosition = TabPosition::Bottom;
+        } else if (tabPositionText == StringView(u8"left")) {
+            tabPosition = TabPosition::Left;
+        } else if (tabPositionText == StringView(u8"right")) {
+            tabPosition = TabPosition::Right;
+        } else {
+            raiseError(StringView(u8"-tabPosition: expected top, bottom, left or right"));
         }
         get("dump", vt.dump);
         get("debug", debugTrace);

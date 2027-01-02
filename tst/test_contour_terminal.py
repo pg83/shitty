@@ -1592,7 +1592,6 @@ class ContourTerminalTest(unittest.TestCase):
                 (0, 0, 0),
             )
 
-    @unittest.expectedFailure
     def test_selection_does_not_change_grapheme_render_layout(self):
         cases = (
             (

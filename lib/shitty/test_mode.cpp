@@ -201,6 +201,11 @@ namespace {
             return primary->update(update);
         }
 
+        bool updatePanes(const PaneFrame* frames, size_t count) override {
+            shadow->updatePanes(frames, count);
+            return primary->updatePanes(frames, count);
+        }
+
         bool repaint() override {
             shadow->repaint();
             return primary->repaint();
@@ -2185,7 +2190,7 @@ int runTestMode(Composer& composer, TestInput& input, plt::WindowEvents& events,
         raiseError(StringView(u8"active session has no harness kit"));
     };
     Vterm* trackedActiveTerminal = sessions->activeTerminal();
-    TestSessionAction trackNewSession([&]() {
+    const auto trackOpenedKit = [&]() {
         TestPty* const extraPty = ptyFactory.handles.back();
         VtermTraceImpl* const extraTrace = traceFactory.traces.back();
         {
@@ -2195,8 +2200,11 @@ int runTestMode(Composer& composer, TestInput& input, plt::WindowEvents& events,
         sessionKits.pushBack({composer.pool->make<TestTerminal>(composer, *sessions->activeTerminal(), *extraTrace->testApi, *extraPty, renderer, window), extraPty, extraTrace});
         trackedActiveTerminal = sessions->activeTerminal();
         renderer.attach(*extraTrace->testApi);
-    });
-    TestSessionAction trackClosedSession([&]() {
+    };
+    TestSessionAction trackNewSession(trackOpenedKit);
+    TestSessionAction trackSplitVertical(trackOpenedKit);
+    TestSessionAction trackSplitHorizontal(trackOpenedKit);
+    const auto trackClosedKit = [&]() {
         size_t closed = sessionKits.length();
         for (size_t at = 0; at < sessionKits.length(); ++at) {
             if (&sessionKits[at].terminal->terminal == trackedActiveTerminal) {
@@ -2213,7 +2221,9 @@ int runTestMode(Composer& composer, TestInput& input, plt::WindowEvents& events,
         sessionKits.popBack();
         trackedActiveTerminal = sessions->activeTerminal();
         renderer.attach(kitFor(trackedActiveTerminal).terminal->testApi);
-    });
+    };
+    TestSessionAction trackClosedSession(trackClosedKit);
+    TestSessionAction trackClosedPane(trackClosedKit);
     const auto trackSwitch = [&]() {
         trackedActiveTerminal = sessions->activeTerminal();
         renderer.attach(kitFor(trackedActiveTerminal).terminal->testApi);
@@ -2224,6 +2234,23 @@ int runTestMode(Composer& composer, TestInput& input, plt::WindowEvents& events,
     composer.closeTabListeners.pushBack(&trackClosedSession);
     composer.prevTabListeners.pushBack(&trackPreviousSession);
     composer.nextTabListeners.pushBack(&trackNextSession);
+    // Panes share the kit bookkeeping: a split opens a kit-able terminal,
+    // closing one retires its kit, and a focus walk retracks.
+    TestSessionAction trackFocusPaneLeft(trackSwitch);
+    TestSessionAction trackFocusPaneRight(trackSwitch);
+    TestSessionAction trackFocusPaneUp(trackSwitch);
+    TestSessionAction trackFocusPaneDown(trackSwitch);
+    TestSessionAction trackFocusPaneNext(trackSwitch);
+    TestSessionAction trackFocusPanePrevious(trackSwitch);
+    composer.splitVerticalListeners.pushBack(&trackSplitVertical);
+    composer.splitHorizontalListeners.pushBack(&trackSplitHorizontal);
+    composer.closePaneListeners.pushBack(&trackClosedPane);
+    composer.focusPaneLeftListeners.pushBack(&trackFocusPaneLeft);
+    composer.focusPaneRightListeners.pushBack(&trackFocusPaneRight);
+    composer.focusPaneUpListeners.pushBack(&trackFocusPaneUp);
+    composer.focusPaneDownListeners.pushBack(&trackFocusPaneDown);
+    composer.focusPaneNextListeners.pushBack(&trackFocusPaneNext);
+    composer.focusPanePreviousListeners.pushBack(&trackFocusPanePrevious);
     FailFontChange failFontChange;
     composer.fontChangedListeners.pushFront(&failFontChange);
     pid_t childPid = -1;
@@ -2723,6 +2750,44 @@ int runTestMode(Composer& composer, TestInput& input, plt::WindowEvents& events,
                             raiseError(StringView(u8"ANSI_MODE needs a mode"));
                         }
                         writeParts(controlFd, StringView(u8"OK "), (i64)(terminal.getAnsiMode((u32)(mode))), StringView(u8"\n"));
+                    } else if (line == StringView(u8"SPLIT_VERTICAL")) {
+                        publishSessionAction(composer.splitVerticalListeners);
+                        writeAll(controlFd, "OK\n");
+                    } else if (line == StringView(u8"SPLIT_HORIZONTAL")) {
+                        publishSessionAction(composer.splitHorizontalListeners);
+                        writeAll(controlFd, "OK\n");
+                    } else if (line == StringView(u8"CLOSE_PANE")) {
+                        publishSessionAction(composer.closePaneListeners);
+                        writeAll(controlFd, "OK\n");
+                    } else if (line == StringView(u8"FOCUS_PANE_LEFT")) {
+                        publishSessionAction(composer.focusPaneLeftListeners);
+                        writeAll(controlFd, "OK\n");
+                    } else if (line == StringView(u8"FOCUS_PANE_RIGHT")) {
+                        publishSessionAction(composer.focusPaneRightListeners);
+                        writeAll(controlFd, "OK\n");
+                    } else if (line == StringView(u8"FOCUS_PANE_UP")) {
+                        publishSessionAction(composer.focusPaneUpListeners);
+                        writeAll(controlFd, "OK\n");
+                    } else if (line == StringView(u8"FOCUS_PANE_DOWN")) {
+                        publishSessionAction(composer.focusPaneDownListeners);
+                        writeAll(controlFd, "OK\n");
+                    } else if (line == StringView(u8"FOCUS_PANE_NEXT")) {
+                        publishSessionAction(composer.focusPaneNextListeners);
+                        writeAll(controlFd, "OK\n");
+                    } else if (line == StringView(u8"FOCUS_PANE_PREVIOUS")) {
+                        publishSessionAction(composer.focusPanePreviousListeners);
+                        writeAll(controlFd, "OK\n");
+                    } else if (line == StringView(u8"PANE_STATE")) {
+                        size_t focusedPane = 0;
+                        for (size_t at = 0; at < sessions->visiblePaneCount(); ++at) {
+                            VisiblePane pane;
+                            if (sessions->visiblePane(at, pane) && pane.focused) {
+                                focusedPane = at;
+                            }
+                        }
+                        char reply[64];
+                        const int length = snprintf(reply, sizeof(reply), "%zu %zu\n", sessions->visiblePaneCount(), focusedPane);
+                        writeAll(controlFd, StringView((const u8*)(reply), (size_t)(length)));
                     } else if (line == StringView(u8"SESSION_STATE")) {
                         char reply[64];
                         const int length = snprintf(reply, sizeof(reply), "%zu %zu\n", sessionKits.length(), activeKitIndex());
@@ -2738,7 +2803,7 @@ int runTestMode(Composer& composer, TestInput& input, plt::WindowEvents& events,
                         window.failNextPresentation();
                         writeAll(controlFd, "OK\n");
                     } else if (line == StringView(u8"REFERENCE_IMAGE")) {
-                        const ReferenceImage image = renderer.image();
+                        const plt::HeadlessFrame image = window.presentedFrame();
                         writeParts(controlFd, StringView(u8"OK "), (i64)(image.width), StringView(u8" "), (i64)(image.height), StringView(u8" "), HexOut{StringView(image.pixels, image.length)}, StringView(u8"\n"));
                     } else if (line == StringView(u8"VULKAN_IMAGE")) {
                         Buffer rgb;
